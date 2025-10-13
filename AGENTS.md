@@ -1,0 +1,44 @@
+# AGENTS.md - Zap JavaScript Runtime
+
+## Project Overview
+A JavaScript runtime written in Zig for learning purposes.
+
+## Commands
+- Build: `zig build`
+- Test: `zig build test`
+- Run: `zig build run`
+- Single test: `zig test <test-file>.zig`
+
+## Architecture
+- Language: Zig
+- Purpose: JavaScript runtime implementation
+- Project structure to be established
+
+## Ground Rules
+
+- Always start with a planning phase with the help of the "Oracle".
+- Bread down larger tasks into smaller self-contained tasks as part of the plan.
+- Write the plan down to a plan/plan-00x with a self descriptive title and a short intro.
+- I will always handle system wide changes(like dependency installation) that require root access.
+- Run `zig fmt` as the last step of each code editing session.
+
+## Tools at your disposal.
+
+### File Operations
+- **Find Files**: `fd`
+- **Find Text**: `rg` (ripgrep)
+- **Find Code Structure** (Zig): `ast-grep --lang zig`
+
+### Data Processing
+- **Select among matches**: pipe to `fzf`
+- **JSON**: `jq`
+- **YAML/XML**: `yq`
+- **Hex/Binary viewing**: `hexyl`
+
+## Code Style
+- Follow Zig style guide: snake_case for functions/variables, PascalCase for types
+- Use `const` over `var` when possible
+- Explicit error handling with Zig error unions
+- Document public APIs with doc comments (`///`)
+- Prefer explicit types over `var` inference for clarity
+- Keep allocator usage explicit and trackable
