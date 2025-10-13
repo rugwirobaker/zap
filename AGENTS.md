@@ -19,6 +19,8 @@ A JavaScript runtime written in Zig for learning purposes.
 - Always start with a planning phase with the help of the "Oracle".
 - Bread down larger tasks into smaller self-contained tasks as part of the plan.
 - Write the plan down to a plan/plan-00x with a self descriptive title and a short intro.
+- Don't execute(code changes) the plan before I give you ane explicit go ahead.
+- Only add documentation to public APIs.
 - I will always handle system wide changes(like dependency installation) that require root access.
 - Run `zig fmt` as the last step of each code editing session.
 

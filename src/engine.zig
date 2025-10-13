@@ -1,6 +1,13 @@
 const std = @import("std");
-const c = @import("bindings.zig").c;
+const bindings = @import("bindings.zig");
+const c = bindings.c;
+const JSErrorCode = bindings.JSErrorCode;
+const JSErrorInfo = bindings.JSErrorInfo;
+const js_err_code_from_name = bindings.js_err_code_from_name;
 
+/// Convert a JavaScriptCore JSStringRef to a UTF-8 byte slice.
+/// Returns: owned []u8 (allocated with alloc) containing the UTF-8 bytes, excluding trailing NUL.
+/// Caller must free the returned slice.
 fn js_string_to_utf8_alloc(alloc: std.mem.Allocator, s: c.JSStringRef) ![]u8 {
     const max = c.JSStringGetMaximumUTF8CStringSize(s);
     const buf = try alloc.alloc(u8, max);
@@ -8,12 +15,61 @@ fn js_string_to_utf8_alloc(alloc: std.mem.Allocator, s: c.JSStringRef) ![]u8 {
     return buf[0 .. written - 1];
 }
 
+/// Convert a JavaScriptCore value to a UTF-8 string via JSValueToStringCopy.
+/// Returns: owned []u8 (allocated with alloc) containing the string representation.
+/// Errors: error.JSException if the conversion throws (e.g., user-defined toString).
+/// Caller must free the returned slice.
 fn value_to_utf8_alloc(alloc: std.mem.Allocator, ctx: c.JSContextRef, v: c.JSValueRef) ![]u8 {
     var ex: c.JSValueRef = null;
     const str = c.JSValueToStringCopy(ctx, v, &ex);
     if (ex != null or str == null) return error.JSException;
     defer c.JSStringRelease(str);
     return js_string_to_utf8_alloc(alloc, str);
+}
+
+/// Convert a JavaScriptCore value to a UTF-8 string, returning null on error.
+/// Returns: owned []u8 or null if conversion fails. Caller must free non-null results.
+fn value_to_utf8_opt(alloc: std.mem.Allocator, ctx: c.JSContextRef, v: c.JSValueRef) ?[]u8 {
+    return value_to_utf8_alloc(alloc, ctx, v) catch null;
+}
+
+/// Get a property value from a JSC object, returning null if undefined/null/missing/exception.
+/// Returns: JSValueRef or null. Does not throw; exceptions are converted to null.
+fn get_prop_value(ctx: c.JSContextRef, obj: c.JSObjectRef, name: [:0]const u8) ?c.JSValueRef {
+    var ex: c.JSValueRef = null;
+    const s_name = c.JSStringCreateWithUTF8CString(name);
+    defer c.JSStringRelease(s_name);
+    const v = c.JSObjectGetProperty(ctx, obj, s_name, &ex);
+    if (ex != null or v == null) return null;
+    if (c.JSValueIsUndefined(ctx, v) or c.JSValueIsNull(ctx, v)) return null;
+    return v;
+}
+
+/// Get a string property from a JSC object, converting it to UTF-8.
+/// Returns: owned []u8 or null if property is missing/unconvertible. Caller must free non-null results.
+fn get_string_prop(alloc: std.mem.Allocator, ctx: c.JSContextRef, obj: c.JSObjectRef, name: [:0]const u8) ?[]u8 {
+    if (get_prop_value(ctx, obj, name)) |v| {
+        return value_to_utf8_opt(alloc, ctx, v);
+    }
+    return null;
+}
+
+/// Get a numeric property from a JSC object, trying multiple property names.
+/// Checks each name in order, returning the first valid number >= 0.
+/// Returns: u32 or null if no valid numeric property found.
+fn get_number_prop(ctx: c.JSContextRef, obj: c.JSObjectRef, names: []const [:0]const u8) ?u32 {
+    for (names) |name| {
+        if (get_prop_value(ctx, obj, name)) |v| {
+            if (c.JSValueIsNumber(ctx, v)) {
+                var ex: c.JSValueRef = null;
+                const n = c.JSValueToNumber(ctx, v, &ex);
+                if (ex == null and n >= 0) {
+                    return @intFromFloat(n);
+                }
+            }
+        }
+    }
+    return null;
 }
 
 /// Engine wraps a JavaScriptCore global execution context and provides helpers
@@ -61,14 +117,174 @@ pub const Engine = struct {
         return value_to_utf8_alloc(alloc, self.ctx, v);
     }
 
-    /// Convert an exception value to a UTF-8 string (helper for formatting errors).
+    /// Write a JavaScript value's string representation to the given writer.
+    /// Writes "[unprintable]" if conversion fails.
     /// Params:
-    /// - alloc: allocator used for the returned bytes; caller must free.
+    /// - w: writer interface to write to.
+    /// - alloc: allocator used for temporary string conversion.
+    /// - v: JSValueRef to convert and write.
+    pub fn write_value(self: *Engine, w: anytype, alloc: std.mem.Allocator, v: c.JSValueRef) void {
+        const s = self.value_to_utf8(alloc, v) catch "[unprintable]";
+        _ = w.writeAll(s) catch {};
+    }
+
+    /// Report an exception to stderr with formatted error information.
+    /// Params:
+    /// - ex: JSValueRef representing the exception to report.
+    pub fn report_exception(self: *Engine, ex: c.JSValueRef) void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const info = self.extract_exception(arena.allocator(), ex);
+        var buf: [4096]u8 = undefined;
+        var bw = std.fs.File.stderr().writer(&buf);
+        _ = self.write_formatted_error(&bw.interface, info) catch {};
+        _ = bw.interface.flush() catch {};
+    }
+
+    /// Extract detailed error information from a JSC exception object.
+    /// Params:
+    /// - alloc: allocator used for the returned strings (owned by caller; caller must free).
     /// - ex: JSValueRef representing a thrown exception from this Engine's context.
-    /// Returns: owned []u8 with the exception's message/description.
-    /// Errors: error.JSException if conversion throws.
-    pub fn format_exception(self: *Engine, alloc: std.mem.Allocator, ex: c.JSValueRef) ![]u8 {
-        return value_to_utf8_alloc(alloc, self.ctx, ex);
+    /// Returns: JSErrorInfo with error type, message, stack, and location details.
+    ///          String fields (name, message, stack, source_url) are owned by caller's allocator.
+    ///          Optional fields (stack, source_url, line, column) may be null if not available.
+    pub fn extract_exception(self: *Engine, alloc: std.mem.Allocator, ex: c.JSValueRef) JSErrorInfo {
+        var name: []const u8 = "Error";
+        var message: []const u8 = "";
+        var stack: ?[]const u8 = null;
+        var source_url: ?[]const u8 = null;
+        var line: ?u32 = null;
+        var column: ?u32 = null;
+
+        if (c.JSValueIsObject(self.ctx, ex)) {
+            var ex2: c.JSValueRef = null;
+            const obj = c.JSValueToObject(self.ctx, ex, &ex2);
+            if (ex2 == null and obj != null) {
+                if (get_string_prop(alloc, self.ctx, obj, "name")) |n| name = n;
+                if (get_string_prop(alloc, self.ctx, obj, "message")) |m| message = m;
+                if (get_string_prop(alloc, self.ctx, obj, "stack")) |s| stack = s;
+                if (get_string_prop(alloc, self.ctx, obj, "sourceURL")) |u| {
+                    source_url = u;
+                } else if (get_string_prop(alloc, self.ctx, obj, "fileName")) |u| {
+                    source_url = u;
+                }
+                line = get_number_prop(self.ctx, obj, &.{ "line", "lineNumber" });
+                column = get_number_prop(self.ctx, obj, &.{ "column", "columnNumber" });
+            }
+        } else {
+            if (value_to_utf8_opt(alloc, self.ctx, ex)) |s| {
+                message = s;
+            } else {
+                message = "Unprintable exception";
+            }
+        }
+
+        const code = js_err_code_from_name(name);
+        return .{
+            .code = code,
+            .name = name,
+            .message = message,
+            .stack = stack,
+            .source_url = source_url,
+            .line = line,
+            .column = column,
+        };
+    }
+
+    /// Write code frame showing source lines around an error.
+    /// Best-effort: silently returns if file cannot be read.
+    /// Params:
+    /// - w: writer interface to write to.
+    /// - file_path: path to source file.
+    /// - line: line number (1-indexed).
+    /// - column: column number (0-indexed).
+    fn write_code_frame(_: *Engine, w: anytype, file_path: []const u8, line: u32, column: u32) !void {
+        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        const source = std.fs.cwd().readFileAlloc(alloc, file_path, 1 << 20) catch return;
+        var it = std.mem.splitScalar(u8, source, '\n');
+        var current_line: u32 = 1;
+        const target_line = line;
+        const context_lines: u32 = 2;
+
+        _ = w.writeAll("\n") catch {};
+
+        while (it.next()) |line_content| : (current_line += 1) {
+            if (current_line >= target_line - context_lines and current_line <= target_line + context_lines) {
+                _ = w.print("{d}", .{current_line}) catch {};
+                _ = w.writeAll(" | ") catch {};
+                _ = w.write(line_content) catch {};
+                _ = w.writeAll("\n") catch {};
+
+                if (current_line == target_line) {
+                    const line_num_width = std.fmt.count("{d}", .{current_line});
+                    var i: u32 = 0;
+                    while (i < line_num_width) : (i += 1) {
+                        _ = w.writeAll(" ") catch {};
+                    }
+                    _ = w.writeAll("   ") catch {};
+                    i = 0;
+                    while (i < column) : (i += 1) {
+                        _ = w.writeAll(" ") catch {};
+                    }
+                    _ = w.writeAll("^\n") catch {};
+                }
+            }
+            if (current_line > target_line + context_lines) break;
+        }
+    }
+
+    /// Format and write error information in Bun-like style.
+    /// Params:
+    /// - w: writer interface to write the formatted error to.
+    /// - err: JSErrorInfo containing the error details.
+    /// Returns: error if writing fails.
+    pub fn write_formatted_error(self: *Engine, w: anytype, err: JSErrorInfo) !void {
+        if (err.source_url) |url| {
+            if (err.line) |line_num| {
+                _ = self.write_code_frame(w, url, line_num, err.column orelse 0) catch {};
+            }
+        }
+
+        _ = w.write(err.name) catch {};
+        _ = w.writeAll(": ") catch {};
+        _ = w.writeAll(err.message) catch {};
+        _ = w.writeAll("\n") catch {};
+
+        if (err.source_url) |url| {
+            const l = err.line orelse 1;
+            const col = err.column orelse 0;
+            _ = w.writeAll("      at ") catch {};
+            _ = w.print("{s}:{d}:{d}\n", .{ url, l, col }) catch {};
+        }
+
+        if (err.stack) |stack| {
+            var it = std.mem.splitScalar(u8, stack, '\n');
+            while (it.next()) |line_bytes| {
+                const line_trim = std.mem.trim(u8, line_bytes, " \t\r");
+                if (line_trim.len == 0) continue;
+                if (std.mem.indexOfScalar(u8, line_trim, '@')) |at_idx| {
+                    const fnname = std.mem.trimRight(u8, line_trim[0..at_idx], " ");
+                    const loc = std.mem.trim(u8, line_trim[at_idx + 1 ..], " ");
+                    _ = w.writeAll("      at ") catch {};
+                    if (fnname.len > 0) {
+                        _ = w.write(fnname) catch {};
+                        _ = w.writeAll(" (") catch {};
+                        _ = w.write(loc) catch {};
+                        _ = w.writeAll(")\n") catch {};
+                    } else {
+                        _ = w.write(loc) catch {};
+                        _ = w.writeAll("\n") catch {};
+                    }
+                } else {
+                    _ = w.writeAll("      ") catch {};
+                    _ = w.write(line_trim) catch {};
+                    _ = w.writeAll("\n") catch {};
+                }
+            }
+        }
     }
 
     /// Evaluate a JavaScript source string in this Engine's context.
@@ -76,12 +292,13 @@ pub const Engine = struct {
     /// - alloc: allocator used internally to create temporary C strings.
     /// - code: UTF-8 JavaScript source.
     /// - label: a filename/label shown in stack traces (sourceURL).
+    /// - print_last_value: if true, print the result to stdout (REPL mode); if false, suppress (script mode).
     /// Behavior:
     /// - On exception: prints a formatted message to stderr and returns error.JSException.
-    /// - On success with a non-null result: prints the result's string representation to stdout.
+    /// - On success with a non-null result and print_last_value=true: prints the result's string representation to stdout.
     /// Returns: void on success; error.JSException on throw.
     /// Notes: Side-effectful (writes to stdout/stderr). Evaluation starts at line 1.
-    pub fn eval_script(self: *Engine, alloc: std.mem.Allocator, code: []const u8, label: []const u8) !void {
+    pub fn eval_script(self: *Engine, alloc: std.mem.Allocator, code: []const u8, label: []const u8, print_last_value: bool) !void {
         var ex: c.JSValueRef = null;
 
         const code_c = try alloc.dupeZ(u8, code);
@@ -96,25 +313,20 @@ pub const Engine = struct {
 
         const global = c.JSContextGetGlobalObject(self.ctx);
         const result = c.JSEvaluateScript(self.ctx, s_code, global, s_label, 1, &ex);
+
         if (ex != null) {
-            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            defer arena.deinit();
-            if (self.format_exception(arena.allocator(), ex)) |s| {
-                var stderr_buffer: [4096]u8 = undefined;
-                var stderr_writer = std.fs.File.stderr().writer(&stderr_buffer);
-                _ = stderr_writer.interface.print("JSC exception: {s}\n", .{s}) catch {};
-                _ = stderr_writer.interface.flush() catch {};
-            } else |_| {}
+            self.report_exception(ex);
             return error.JSException;
         }
-        if (result != null) {
+        if (result != null and print_last_value) {
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
-            const s = self.value_to_utf8(arena.allocator(), result) catch "undefined";
             var stdout_buffer: [4096]u8 = undefined;
             var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
-            try stdout_writer.interface.print("{s}\n", .{s});
-            try stdout_writer.interface.flush();
+            const w = &stdout_writer.interface;
+            self.write_value(w, arena.allocator(), result);
+            _ = w.writeByte('\n') catch {};
+            _ = w.flush() catch {};
         }
     }
 
@@ -128,6 +340,7 @@ pub const Engine = struct {
     /// Params:
     /// - name: zero-terminated UTF-8 function name (used in stack traces/debuggers).
     /// - cb: JSObjectCallAsFunctionCallback invoked when JS calls this function.
+    ///       Must use callconv(.c) calling convention.
     /// Returns: JSObjectRef for the function, in this Engine's context.
     /// Notes: Install it on an object/global via set_property or set_global_object.
     ///        Protect with JSValueProtect if you retain it across calls.
@@ -159,11 +372,7 @@ pub const Engine = struct {
     /// Errors: error.JSException if the assignment triggers an exception.
     /// Notes: Equivalent to set_property(global, name, obj, kJSPropertyAttributeNone).
     pub fn set_global_object(self: *Engine, name: [:0]const u8, obj: c.JSObjectRef) !void {
-        var ex: c.JSValueRef = null;
-        const s_name = c.JSStringCreateWithUTF8CString(name);
-        defer c.JSStringRelease(s_name);
         const global = c.JSContextGetGlobalObject(self.ctx);
-        c.JSObjectSetProperty(self.ctx, global, s_name, obj, c.kJSPropertyAttributeNone, &ex);
-        if (ex != null) return error.JSException;
+        try self.set_property(global, name, obj, c.kJSPropertyAttributeNone);
     }
 };

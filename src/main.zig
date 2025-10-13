@@ -20,6 +20,11 @@ pub fn main() !void {
     if (args.len >= 3 and std.mem.eql(u8, args[1], "run")) {
         const source = try std.fs.cwd().readFileAlloc(alloc, args[2], 1 << 20);
         defer alloc.free(source);
-        try engine.eval_script(alloc, source, args[2]);
+        engine.eval_script(alloc, source, args[2], false) catch |err| {
+            if (err == error.JSException) {
+                std.process.exit(1);
+            }
+            return err;
+        };
     }
 }

@@ -18,16 +18,12 @@ fn console_log(
     const w = &stdout_writer.interface;
     var first = true;
     var i: usize = 0;
+    var temp_engine = Engine{ .ctx = @constCast(ctx) };
     while (i < argc) : (i += 1) {
         if (!first) _ = w.writeAll(" ") catch {};
         first = false;
         if (argv[i] != null) {
-            var temp_engine = Engine{ .ctx = @constCast(ctx) };
-            if (temp_engine.value_to_utf8(arena.allocator(), argv[i])) |s| {
-                _ = w.writeAll(s) catch {};
-            } else |_| {
-                _ = w.writeAll("[unprintable]") catch {};
-            }
+            temp_engine.write_value(w, arena.allocator(), argv[i]);
         }
     }
     _ = w.writeByte('\n') catch {};
