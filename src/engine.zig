@@ -120,11 +120,12 @@ pub const Engine = struct {
     /// Write a JavaScript value's string representation to the given writer.
     /// Writes "[unprintable]" if conversion fails.
     /// Params:
+    /// - ctx: JSContextRef for string conversion.
     /// - w: writer interface to write to.
     /// - alloc: allocator used for temporary string conversion.
     /// - v: JSValueRef to convert and write.
-    pub fn write_value(self: *Engine, w: anytype, alloc: std.mem.Allocator, v: c.JSValueRef) void {
-        const s = self.value_to_utf8(alloc, v) catch "[unprintable]";
+    pub fn write_value(ctx: c.JSContextRef, w: anytype, alloc: std.mem.Allocator, v: c.JSValueRef) void {
+        const s = value_to_utf8_alloc(alloc, ctx, v) catch "[unprintable]";
         _ = w.writeAll(s) catch {};
     }
 
@@ -324,7 +325,7 @@ pub const Engine = struct {
             var stdout_buffer: [4096]u8 = undefined;
             var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
             const w = &stdout_writer.interface;
-            self.write_value(w, arena.allocator(), result);
+            write_value(self.ctx, w, arena.allocator(), result);
             _ = w.writeByte('\n') catch {};
             _ = w.flush() catch {};
         }
