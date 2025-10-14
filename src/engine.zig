@@ -107,6 +107,13 @@ pub const Engine = struct {
         c.JSGlobalContextRelease(self.ctx);
     }
 
+    /// Get the underlying JavaScriptCore context for low-level JSC API calls.
+    /// Returns: JSContextRef for this Engine's context.
+    /// Notes: Use sparingly; prefer Engine methods when available for better abstraction.
+    pub fn get_context(self: *Engine) c.JSContextRef {
+        return self.ctx;
+    }
+
     /// Convert a JavaScript value to a UTF-8 string using JSValueToStringCopy.
     /// Params:
     /// - alloc: allocator used for the returned bytes; caller must free.
@@ -138,10 +145,13 @@ pub const Engine = struct {
     /// - alloc: allocator used for temporary string conversions.
     /// - ex: JSValueRef representing the exception to report.
     pub fn report_exception(self: *Engine, alloc: std.mem.Allocator, ex: c.JSValueRef) void {
-        const info = self.extract_exception(alloc, ex);
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+
+        const info = self.extract_exception(arena.allocator(), ex);
         var buf: [4096]u8 = undefined;
         var bw = std.fs.File.stderr().writer(&buf);
-        _ = self.write_formatted_error(&bw.interface, alloc, info) catch {};
+        _ = self.write_formatted_error(&bw.interface, arena.allocator(), info) catch {};
         _ = bw.interface.flush() catch {};
     }
 
@@ -300,7 +310,7 @@ pub const Engine = struct {
     /// - On success with a non-null result and print_last_value=true: prints the result's string representation to stdout.
     /// Returns: void on success; error.JSException on throw.
     /// Notes: Side-effectful (writes to stdout/stderr). Evaluation starts at line 1.
-    pub fn eval_script(self: *Engine, alloc: std.mem.Allocator, code: []const u8, label: []const u8, print_last_value: bool) !void {
+    pub fn eval_script(self: *Engine, alloc: std.mem.Allocator, code: []const u8, label: []const u8) !c.JSValueRef {
         var ex: c.JSValueRef = null;
 
         const code_c = try alloc.dupeZ(u8, code);
@@ -320,14 +330,7 @@ pub const Engine = struct {
             self.report_exception(alloc, ex);
             return error.JSException;
         }
-        if (result != null and print_last_value) {
-            var stdout_buffer: [4096]u8 = undefined;
-            var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
-            const w = &stdout_writer.interface;
-            write_value(self.ctx, w, alloc, result);
-            _ = w.writeByte('\n') catch {};
-            _ = w.flush() catch {};
-        }
+        return result orelse c.JSValueMakeUndefined(self.ctx);
     }
 
     /// Create a new empty object in this Engine's context.

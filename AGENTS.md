@@ -24,6 +24,11 @@ A JavaScript runtime written in Zig for learning purposes.
 - I will always handle system wide changes(like dependency installation) that require root access.
 - Run `zig fmt` as the last step of each code editing session.
 
+## Efficiency tips
+
+- It's not yet a standard but a lot of content websites now return plain text or markdown when instructed so.
+Whenever possible set `Accept: text/markdown` or `Accept: text/plain` on WebFetch to indicate content type preference.
+
 ## Tools at your disposal.
 
 ### File Operations

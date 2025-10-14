@@ -69,6 +69,28 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    exe_unit_tests.linkLibC();
+    
+    // Add JavaScriptCore dependencies for tests
+    var jsc_cflags_iter_test = std.mem.tokenizeScalar(u8, jsc_cflags_result, ' ');
+    while (jsc_cflags_iter_test.next()) |flag| {
+        if (std.mem.startsWith(u8, flag, "-I")) {
+            const path = std.mem.trim(u8, flag[2..], "\n\r");
+            exe_unit_tests.root_module.addIncludePath(.{ .cwd_relative = path });
+        }
+    }
+    
+    var jsc_libs_iter_test = std.mem.tokenizeScalar(u8, jsc_libs_result, ' ');
+    while (jsc_libs_iter_test.next()) |flag| {
+        if (std.mem.startsWith(u8, flag, "-l")) {
+            exe_unit_tests.linkSystemLibrary(std.mem.trim(u8, flag[2..], "\n\r"));
+        } else if (std.mem.startsWith(u8, flag, "-L")) {
+            const path = std.mem.trim(u8, flag[2..], "\n\r");
+            exe_unit_tests.addLibraryPath(.{ .cwd_relative = path });
+        }
+    }
+    
+    exe_unit_tests.root_module.addImport("xev", xev_dep.module("xev"));
 
     const run_exe_unit_tests = b.addRunArtifact(exe_unit_tests);
 
