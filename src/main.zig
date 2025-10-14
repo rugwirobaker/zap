@@ -2,7 +2,6 @@ const std = @import("std");
 const xev = @import("xev");
 const Engine = @import("engine.zig").Engine;
 const Runtime = @import("runtime.zig").Runtime;
-const console_sys = @import("sys/console.zig");
 
 // Test imports
 test {
@@ -29,7 +28,6 @@ pub fn main() !void {
     var runtime = try Runtime.init(gpa_allocator, &loop, &engine);
     defer runtime.deinit();
 
-    try console_sys.register_console(&engine);
     try runtime.install_globals();
 
     const args = try std.process.argsAlloc(alloc);

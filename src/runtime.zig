@@ -441,6 +441,39 @@ pub const Runtime = struct {
         exception.* = c.JSValueMakeString(ctx, msg_str);
     }
 
+    // console.log(...args)
+    fn console_log_callback(
+        ctx: c.JSContextRef,
+        _: c.JSObjectRef,
+        _: c.JSObjectRef,
+        argc: usize,
+        argv: [*c]const c.JSValueRef,
+        _: [*c]c.JSValueRef,
+    ) callconv(.c) c.JSValueRef {
+        const runtime = get_runtime_from_context(ctx) orelse {
+            return c.JSValueMakeUndefined(ctx);
+        };
+
+        var arena = std.heap.ArenaAllocator.init(runtime.allocator);
+        defer arena.deinit();
+
+        var buf: [4096]u8 = undefined;
+        var stdout_writer = std.fs.File.stdout().writer(&buf);
+        const w = &stdout_writer.interface;
+        var first = true;
+        var i: usize = 0;
+        while (i < argc) : (i += 1) {
+            if (!first) _ = w.writeAll(" ") catch {};
+            first = false;
+            if (argv[i] != null) {
+                Engine.write_value(ctx, w, arena.allocator(), argv[i]);
+            }
+        }
+        _ = w.writeByte('\n') catch {};
+        _ = w.flush() catch {};
+        return c.JSValueMakeUndefined(ctx);
+    }
+
     // setTimeout(callback, delay, ...args)
     fn set_timeout_callback(
         ctx: c.JSContextRef,
@@ -627,13 +660,21 @@ pub const Runtime = struct {
         return clear_timeout_callback(ctx, function, thisObject, argumentCount, arguments, exception);
     }
 
+    /// Installs console.log on the global object.
+    pub fn install_console(self: *Runtime) !void {
+        const console_obj = self.engine.create_object();
+        const log_fn = self.engine.create_function("log", console_log_callback);
+        try self.engine.set_property(console_obj, "log", log_fn, c.kJSPropertyAttributeReadOnly);
+        try self.engine.set_global_object("console", console_obj);
+    }
+
     /// Installs JavaScript timer APIs (setTimeout, clearTimeout, setInterval, clearInterval)
-    /// on the global object. Must be called before executing JavaScript code that uses timers.
-    pub fn install_globals(self: *Runtime) !void {
+    /// on the global object.
+    fn install_timers(self: *Runtime) !void {
         const ctx = self.engine.ctx;
         const global = c.JSContextGetGlobalObject(ctx);
 
-        // Create wrapper object to store runtime pointer
+        // Create wrapper object to store runtime pointer (still needs raw JSC for private data)
         const wrapper_class = c.JSClassCreate(&std.mem.zeroes(c.JSClassDefinition));
         defer c.JSClassRelease(wrapper_class);
 
@@ -643,29 +684,25 @@ pub const Runtime = struct {
 
         c.JSObjectSetProperty(ctx, global, prop_name, wrapper, c.kJSPropertyAttributeDontEnum, null);
 
-        // Create setTimeout function
-        const set_timeout_name = c.JSStringCreateWithUTF8CString("setTimeout");
-        defer c.JSStringRelease(set_timeout_name);
-        const set_timeout_fn = c.JSObjectMakeFunctionWithCallback(ctx, set_timeout_name, set_timeout_callback);
-        c.JSObjectSetProperty(ctx, global, set_timeout_name, set_timeout_fn, c.kJSPropertyAttributeNone, null);
+        // Register timer functions using Engine API
+        const set_timeout_fn = self.engine.create_function("setTimeout", set_timeout_callback);
+        try self.engine.set_global_object("setTimeout", set_timeout_fn);
 
-        // Create clearTimeout function
-        const clear_timeout_name = c.JSStringCreateWithUTF8CString("clearTimeout");
-        defer c.JSStringRelease(clear_timeout_name);
-        const clear_timeout_fn = c.JSObjectMakeFunctionWithCallback(ctx, clear_timeout_name, clear_timeout_callback);
-        c.JSObjectSetProperty(ctx, global, clear_timeout_name, clear_timeout_fn, c.kJSPropertyAttributeNone, null);
+        const clear_timeout_fn = self.engine.create_function("clearTimeout", clear_timeout_callback);
+        try self.engine.set_global_object("clearTimeout", clear_timeout_fn);
 
-        // Create setInterval function
-        const set_interval_name = c.JSStringCreateWithUTF8CString("setInterval");
-        defer c.JSStringRelease(set_interval_name);
-        const set_interval_fn = c.JSObjectMakeFunctionWithCallback(ctx, set_interval_name, set_interval_callback);
-        c.JSObjectSetProperty(ctx, global, set_interval_name, set_interval_fn, c.kJSPropertyAttributeNone, null);
+        const set_interval_fn = self.engine.create_function("setInterval", set_interval_callback);
+        try self.engine.set_global_object("setInterval", set_interval_fn);
 
-        // Create clearInterval function
-        const clear_interval_name = c.JSStringCreateWithUTF8CString("clearInterval");
-        defer c.JSStringRelease(clear_interval_name);
-        const clear_interval_fn = c.JSObjectMakeFunctionWithCallback(ctx, clear_interval_name, clear_interval_callback);
-        c.JSObjectSetProperty(ctx, global, clear_interval_name, clear_interval_fn, c.kJSPropertyAttributeNone, null);
+        const clear_interval_fn = self.engine.create_function("clearInterval", clear_interval_callback);
+        try self.engine.set_global_object("clearInterval", clear_interval_fn);
+    }
+
+    /// Installs all global JavaScript APIs (console, timers) on the global object.
+    /// Must be called before executing JavaScript code that uses these APIs.
+    pub fn install_globals(self: *Runtime) !void {
+        try self.install_console();
+        try self.install_timers();
     }
 };
 
