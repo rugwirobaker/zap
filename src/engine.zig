@@ -125,20 +125,23 @@ pub const Engine = struct {
     /// - alloc: allocator used for temporary string conversion.
     /// - v: JSValueRef to convert and write.
     pub fn write_value(ctx: c.JSContextRef, w: anytype, alloc: std.mem.Allocator, v: c.JSValueRef) void {
-        const s = value_to_utf8_alloc(alloc, ctx, v) catch "[unprintable]";
-        _ = w.writeAll(s) catch {};
+        if (value_to_utf8_alloc(alloc, ctx, v)) |s| {
+            defer alloc.free(s);
+            _ = w.writeAll(s) catch {};
+        } else |_| {
+            _ = w.writeAll("[unprintable]") catch {};
+        }
     }
 
     /// Report an exception to stderr with formatted error information.
     /// Params:
+    /// - alloc: allocator used for temporary string conversions.
     /// - ex: JSValueRef representing the exception to report.
-    pub fn report_exception(self: *Engine, ex: c.JSValueRef) void {
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
-        const info = self.extract_exception(arena.allocator(), ex);
+    pub fn report_exception(self: *Engine, alloc: std.mem.Allocator, ex: c.JSValueRef) void {
+        const info = self.extract_exception(alloc, ex);
         var buf: [4096]u8 = undefined;
         var bw = std.fs.File.stderr().writer(&buf);
-        _ = self.write_formatted_error(&bw.interface, info) catch {};
+        _ = self.write_formatted_error(&bw.interface, alloc, info) catch {};
         _ = bw.interface.flush() catch {};
     }
 
@@ -196,14 +199,11 @@ pub const Engine = struct {
     /// Best-effort: silently returns if file cannot be read.
     /// Params:
     /// - w: writer interface to write to.
+    /// - alloc: allocator used for reading the source file.
     /// - file_path: path to source file.
     /// - line: line number (1-indexed).
     /// - column: column number (0-indexed).
-    fn write_code_frame(_: *Engine, w: anytype, file_path: []const u8, line: u32, column: u32) !void {
-        var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer arena.deinit();
-        const alloc = arena.allocator();
-
+    fn write_code_frame(_: *Engine, w: anytype, alloc: std.mem.Allocator, file_path: []const u8, line: u32, column: u32) !void {
         const source = std.fs.cwd().readFileAlloc(alloc, file_path, 1 << 20) catch return;
         var it = std.mem.splitScalar(u8, source, '\n');
         var current_line: u32 = 1;
@@ -240,12 +240,13 @@ pub const Engine = struct {
     /// Format and write error information in Bun-like style.
     /// Params:
     /// - w: writer interface to write the formatted error to.
+    /// - alloc: allocator used for reading source files in code frames.
     /// - err: JSErrorInfo containing the error details.
     /// Returns: error if writing fails.
-    pub fn write_formatted_error(self: *Engine, w: anytype, err: JSErrorInfo) !void {
+    pub fn write_formatted_error(self: *Engine, w: anytype, alloc: std.mem.Allocator, err: JSErrorInfo) !void {
         if (err.source_url) |url| {
             if (err.line) |line_num| {
-                _ = self.write_code_frame(w, url, line_num, err.column orelse 0) catch {};
+                _ = self.write_code_frame(w, alloc, url, line_num, err.column orelse 0) catch {};
             }
         }
 
@@ -316,16 +317,14 @@ pub const Engine = struct {
         const result = c.JSEvaluateScript(self.ctx, s_code, global, s_label, 1, &ex);
 
         if (ex != null) {
-            self.report_exception(ex);
+            self.report_exception(alloc, ex);
             return error.JSException;
         }
         if (result != null and print_last_value) {
-            var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-            defer arena.deinit();
             var stdout_buffer: [4096]u8 = undefined;
             var stdout_writer = std.fs.File.stdout().writer(&stdout_buffer);
             const w = &stdout_writer.interface;
-            write_value(self.ctx, w, arena.allocator(), result);
+            write_value(self.ctx, w, alloc, result);
             _ = w.writeByte('\n') catch {};
             _ = w.flush() catch {};
         }
