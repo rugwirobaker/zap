@@ -466,9 +466,10 @@ pub const Runtime = struct {
         // Use reusable buffer pool to avoid mmap/munmap syscalls
         var fba = std.heap.FixedBufferAllocator.init(runtime.console_buffer);
 
+        // Build output in stack buffer, then single write to avoid repeated stdout locks
         var buf: [4096]u8 = undefined;
-        var stdout_writer = std.fs.File.stdout().writer(&buf);
-        const w = &stdout_writer.interface;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
         var first = true;
         var i: usize = 0;
         while (i < argc) : (i += 1) {
@@ -479,7 +480,9 @@ pub const Runtime = struct {
             }
         }
         _ = w.writeByte('\n') catch {};
-        _ = w.flush() catch {};
+
+        // Single unbuffered write to stdout
+        _ = std.fs.File.stdout().writeAll(fbs.getWritten()) catch {};
         return c.JSValueMakeUndefined(ctx);
     }
 
@@ -488,7 +491,7 @@ pub const Runtime = struct {
         ctx: c.JSContextRef,
         function: c.JSObjectRef,
         thisObject: c.JSObjectRef,
-        argumentCount: usize,
+        argument_count: usize,
         arguments: [*c]const c.JSValueRef,
         exception: [*c]c.JSValueRef,
     ) callconv(.c) c.JSValueRef {
@@ -501,7 +504,7 @@ pub const Runtime = struct {
         };
 
         // Validate arguments
-        if (argumentCount < 1) {
+        if (argument_count < 1) {
             set_exception(ctx, exception, "setTimeout requires at least 1 argument");
             return c.JSValueMakeUndefined(ctx);
         }
@@ -521,15 +524,15 @@ pub const Runtime = struct {
         }
 
         // Coerce delay to u64 (default 0)
-        const delay_ms: u64 = if (argumentCount >= 2)
+        const delay_ms: u64 = if (argument_count >= 2)
             js_value_to_u64(ctx, arguments[1]) orelse 0
         else
             0;
 
         // Capture variadic args (skip callback and delay)
         const args_start: usize = 2;
-        const args_count = if (argumentCount > args_start)
-            argumentCount - args_start
+        const args_count = if (argument_count > args_start)
+            argument_count - args_start
         else
             0;
 
