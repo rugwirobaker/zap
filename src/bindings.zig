@@ -44,3 +44,18 @@ pub fn js_err_code_from_name(name: []const u8) JSErrorCode {
     }
     return .@"error";
 }
+
+/// Map a JSErrorCode enum value to its JavaScript error name.
+/// Returns: zero-terminated error name string (e.g., "TypeError").
+pub fn js_err_name_from_code(code: JSErrorCode) [:0]const u8 {
+    return switch (code) {
+        .reference_error => "ReferenceError",
+        .type_error => "TypeError",
+        .range_error => "RangeError",
+        .syntax_error => "SyntaxError",
+        .uri_error => "URIError",
+        .eval_error => "EvalError",
+        .aggregate_error => "AggregateError",
+        .@"error" => "Error",
+    };
+}

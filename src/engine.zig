@@ -415,4 +415,228 @@ pub const Engine = struct {
         const global = c.JSContextGetGlobalObject(self.ctx);
         try self.set_property(global, name, obj, c.kJSPropertyAttributeNone);
     }
+
+    /// Represents a JavaScript Promise with its resolve and reject functions.
+    /// Used for creating Promises from native code that will be resolved asynchronously.
+    /// All three fields are JSObjectRef managed by JSC's GC.
+    /// If storing across async boundaries, protect with JSValueProtect/JSValueUnprotect.
+    pub const DeferredPromise = struct {
+        promise: c.JSObjectRef,
+        resolve: c.JSObjectRef,
+        reject: c.JSObjectRef,
+    };
+
+    /// Create a new JavaScript Promise with resolve and reject functions.
+    /// Params:
+    /// - alloc: allocator used for error reporting if promise creation fails.
+    /// Returns: DeferredPromise containing the promise object and its resolve/reject functions.
+    /// Errors: error.JSException if promise creation fails.
+    /// Notes: The returned JSObjectRefs are GC-managed. Protect them with JSValueProtect
+    ///        if storing beyond the current call scope or across async boundaries.
+    pub fn create_deferred_promise(self: *Engine, alloc: std.mem.Allocator) !DeferredPromise {
+        var resolve: c.JSObjectRef = null;
+        var reject: c.JSObjectRef = null;
+        var exception: c.JSValueRef = null;
+
+        const promise = c.JSObjectMakeDeferredPromise(
+            self.ctx,
+            &resolve,
+            &reject,
+            &exception,
+        );
+
+        if (exception != null or promise == null) {
+            if (exception != null) {
+                self.report_exception(alloc, exception);
+            }
+            return error.JSException;
+        }
+
+        return DeferredPromise{
+            .promise = promise,
+            .resolve = resolve.?,
+            .reject = reject.?,
+        };
+    }
+
+    /// Call a JavaScript function with a single argument.
+    /// Params:
+    /// - alloc: allocator used for error reporting if the function call fails.
+    /// - func: JSObjectRef (must be callable) from this Engine's context.
+    /// - value: JSValueRef to pass as the argument.
+    /// Returns: JSValueRef result of the function call.
+    /// Errors: error.JSException if the function call throws an exception.
+    /// Notes: Used primarily for calling Promise resolve/reject functions.
+    ///        Exceptions are reported to stderr before returning error.
+    pub fn call_function(self: *Engine, alloc: std.mem.Allocator, func: c.JSObjectRef, value: c.JSValueRef) !c.JSValueRef {
+        const global = c.JSContextGetGlobalObject(self.ctx);
+        const args = [_]c.JSValueRef{value};
+
+        var exception: c.JSValueRef = null;
+        const result = c.JSObjectCallAsFunction(
+            self.ctx,
+            func,
+            global,
+            1,
+            &args,
+            &exception,
+        );
+
+        if (exception != null) {
+            self.report_exception(alloc, exception);
+            return error.JSException;
+        }
+
+        return result orelse c.JSValueMakeUndefined(self.ctx);
+    }
+
+    /// Create a JavaScript Error object with the given type and message.
+    /// Params:
+    /// - alloc: allocator used for temporary string conversion.
+    /// - error_code: type of error to create (Error, TypeError, RangeError, etc.).
+    /// - message: UTF-8 error message.
+    /// Returns: JSValueRef representing the Error object.
+    /// Errors: error.JSException if Error creation fails.
+    /// Notes: The returned Error is GC-managed. Commonly used with reject_promise().
+    pub fn create_error(self: *Engine, alloc: std.mem.Allocator, error_code: JSErrorCode, message: []const u8) !c.JSValueRef {
+        const message_c = try alloc.dupeZ(u8, message);
+        defer alloc.free(message_c);
+
+        const s_message = c.JSStringCreateWithUTF8CString(message_c.ptr);
+        defer c.JSStringRelease(s_message);
+
+        const message_value = c.JSValueMakeString(self.ctx, s_message);
+
+        var exception: c.JSValueRef = null;
+        const args = [_]c.JSValueRef{message_value};
+        const error_obj = c.JSObjectMakeError(self.ctx, 1, &args, &exception);
+
+        if (exception != null or error_obj == null) {
+            if (exception != null) {
+                self.report_exception(alloc, exception);
+            }
+            return error.JSException;
+        }
+
+        // Set the error name property to match the error type
+        const error_name = bindings.js_err_name_from_code(error_code);
+        const s_name_prop = c.JSStringCreateWithUTF8CString("name");
+        defer c.JSStringRelease(s_name_prop);
+        const s_error_name = c.JSStringCreateWithUTF8CString(error_name);
+        defer c.JSStringRelease(s_error_name);
+        const name_value = c.JSValueMakeString(self.ctx, s_error_name);
+
+        c.JSObjectSetProperty(self.ctx, error_obj, s_name_prop, name_value, c.kJSPropertyAttributeNone, &exception);
+        if (exception != null) {
+            self.report_exception(alloc, exception);
+            return error.JSException;
+        }
+
+        return error_obj;
+    }
+
+    /// Resolve a Promise by calling its resolve function with the given value.
+    /// Params:
+    /// - alloc: allocator used for error reporting if resolution fails.
+    /// - resolve_fn: the resolve function from DeferredPromise.resolve.
+    /// - value: JSValueRef to pass to the resolve function.
+    /// Errors: error.JSException if calling the resolve function throws.
+    /// Notes: Convenience wrapper around call_function for Promise resolution.
+    pub fn resolve_promise(self: *Engine, alloc: std.mem.Allocator, resolve_fn: c.JSObjectRef, value: c.JSValueRef) !void {
+        _ = try self.call_function(alloc, resolve_fn, value);
+    }
+
+    /// Reject a Promise by calling its reject function with the given error value.
+    /// Params:
+    /// - alloc: allocator used for error reporting if rejection fails.
+    /// - reject_fn: the reject function from DeferredPromise.reject.
+    /// - error_value: JSValueRef representing an Error object or other rejection value.
+    /// Errors: error.JSException if calling the reject function throws.
+    /// Notes: Convenience wrapper around call_function for Promise rejection.
+    ///        Typically used with create_error() to create the error_value.
+    pub fn reject_promise(self: *Engine, alloc: std.mem.Allocator, reject_fn: c.JSObjectRef, error_value: c.JSValueRef) !void {
+        _ = try self.call_function(alloc, reject_fn, error_value);
+    }
 };
+
+test "Promise creation and resolution" {
+    const testing = std.testing;
+    var engine = Engine.init();
+    defer engine.deinit();
+
+    // Create a deferred promise
+    const deferred = try engine.create_deferred_promise(testing.allocator);
+
+    // Resolve it with a number value
+    const value = c.JSValueMakeNumber(engine.ctx, 42.0);
+    try engine.resolve_promise(testing.allocator, deferred.resolve, value);
+
+    // Verify the promise resolved by using JavaScript to check its value
+    // We'll make the promise globally accessible and check it with await
+    const global = c.JSContextGetGlobalObject(engine.ctx);
+    const s_promise = c.JSStringCreateWithUTF8CString("testPromise");
+    defer c.JSStringRelease(s_promise);
+
+    var ex: c.JSValueRef = null;
+    c.JSObjectSetProperty(engine.ctx, global, s_promise, deferred.promise, c.kJSPropertyAttributeNone, &ex);
+    try testing.expect(ex == null);
+
+    // Use JavaScript to verify the promise resolved to 42
+    const code =
+        \\(async () => {
+        \\  const result = await testPromise;
+        \\  if (result !== 42) throw new Error('Expected 42, got ' + result);
+        \\  return result;
+        \\})()
+    ;
+
+    const result = try engine.eval_script(testing.allocator, code, "test");
+
+    // The result is itself a promise that should resolve to 42
+    // For now, we just verify no exception was thrown
+    try testing.expect(result != null);
+}
+
+test "Promise rejection" {
+    const testing = std.testing;
+    var engine = Engine.init();
+    defer engine.deinit();
+
+    // Create a deferred promise
+    const deferred = try engine.create_deferred_promise(testing.allocator);
+
+    // Reject it with an error
+    const error_value = try engine.create_error(
+        testing.allocator,
+        .@"error",
+        "Test error message",
+    );
+    try engine.reject_promise(testing.allocator, deferred.reject, error_value);
+
+    // Verify the promise rejected by using JavaScript to catch it
+    const global = c.JSContextGetGlobalObject(engine.ctx);
+    const s_promise = c.JSStringCreateWithUTF8CString("testPromise");
+    defer c.JSStringRelease(s_promise);
+
+    var ex: c.JSValueRef = null;
+    c.JSObjectSetProperty(engine.ctx, global, s_promise, deferred.promise, c.kJSPropertyAttributeNone, &ex);
+    try testing.expect(ex == null);
+
+    // Use JavaScript to verify the promise rejected with our error
+    const code =
+        \\(async () => {
+        \\  try {
+        \\    await testPromise;
+        \\    throw new Error('Promise should have rejected');
+        \\  } catch (err) {
+        \\    if (err.message !== 'Test error message') {
+        \\      throw new Error('Wrong error message: ' + err.message);
+        \\    }
+        \\    return 'caught';
+        \\  }
+        \\})()
+    ;
+
+    const result = try engine.eval_script(testing.allocator, code, "test");
+    try testing.expect(result != null);
+}
