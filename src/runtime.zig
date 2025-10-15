@@ -17,6 +17,7 @@ const Scheduler = @import("scheduler.zig").Scheduler;
 const Engine = @import("engine.zig").Engine;
 const bindings = @import("bindings.zig");
 const c = bindings.c;
+const zap = @import("sys/zap.zig");
 
 /// Runtime metadata
 pub const Name = "Zap";
@@ -34,13 +35,17 @@ const JsTimerBinding = struct {
 /// JavaScript runtime with timer support via libxev event loop.
 /// Integrates Scheduler, Engine (JavaScriptCore), and libxev for async timer execution.
 /// Manages GC protection for JavaScript callbacks and arguments.
+/// Owns and manages the event loop and threadpool for file operations.
 pub const Runtime = struct {
     allocator: Allocator,
-    loop: *xev.Loop,
+    loop: xev.Loop,
+    threadpool: xev.ThreadPool,
+    threadpool_shutdown: bool,
     scheduler: *Scheduler,
     engine: *Engine,
     bindings: std.AutoHashMap(u64, *JsTimerBinding),
     protected_count: usize,
+    pending_operations: usize,
     driver: xev.Timer,
     driver_completion: xev.Completion,
     driver_armed: bool,
@@ -49,10 +54,22 @@ pub const Runtime = struct {
     invoke_counter: usize,
     console_buffer: []u8,
 
-    /// Creates a new Runtime with the given allocator, event loop, and JavaScript engine.
+    /// Creates a new Runtime with the given allocator and JavaScript engine.
+    /// Creates and owns an event loop configured with a threadpool for async file operations.
     /// The runtime is ready to schedule timers after calling `install_globals()`.
-    pub fn init(allocator: Allocator, loop: *xev.Loop, engine: *Engine) !*Runtime {
+    pub fn init(allocator: Allocator, engine: *Engine) !*Runtime {
         const self = try allocator.create(Runtime);
+        errdefer allocator.destroy(self);
+
+        // Initialize threadpool for file operations
+        const threadpool = xev.ThreadPool.init(.{});
+        self.threadpool = threadpool;
+        self.threadpool_shutdown = false;
+
+        // Initialize event loop with threadpool
+        const loop = try xev.Loop.init(.{ .thread_pool = &self.threadpool });
+        self.loop = loop;
+        errdefer self.loop.deinit();
 
         const scheduler_mod = @import("scheduler.zig");
         const now_ctx = scheduler_mod.NowContext{
@@ -61,26 +78,26 @@ pub const Runtime = struct {
         };
 
         const scheduler = try Scheduler.init(allocator, now_ctx);
+        errdefer scheduler.deinit();
 
         // Allocate reusable buffer for console.log string conversions
         // 16KB should handle most log messages without syscalls
         const console_buffer = try allocator.alloc(u8, 16384);
+        errdefer allocator.free(console_buffer);
 
-        self.* = .{
-            .allocator = allocator,
-            .loop = loop,
-            .scheduler = scheduler,
-            .engine = engine,
-            .bindings = std.AutoHashMap(u64, *JsTimerBinding).init(allocator),
-            .protected_count = 0,
-            .driver = try xev.Timer.init(),
-            .driver_completion = .{},
-            .driver_armed = false,
-            .driver_due_ns = 0,
-            .running = false,
-            .invoke_counter = 0,
-            .console_buffer = console_buffer,
-        };
+        self.allocator = allocator;
+        self.scheduler = scheduler;
+        self.engine = engine;
+        self.bindings = std.AutoHashMap(u64, *JsTimerBinding).init(allocator);
+        self.protected_count = 0;
+        self.pending_operations = 0;
+        self.driver = try xev.Timer.init();
+        self.driver_completion = .{};
+        self.driver_armed = false;
+        self.driver_due_ns = 0;
+        self.running = false;
+        self.invoke_counter = 0;
+        self.console_buffer = console_buffer;
 
         return self;
     }
@@ -107,7 +124,29 @@ pub const Runtime = struct {
         self.allocator.free(self.console_buffer);
 
         self.scheduler.deinit();
+
+        // Shutdown threadpool
+        if (!self.threadpool_shutdown) {
+            self.threadpool.shutdown();
+            self.threadpool_shutdown = true;
+        }
+        self.threadpool.deinit();
+
+        // Deinit loop (now owned by Runtime)
+        self.loop.deinit();
+
         self.allocator.destroy(self);
+    }
+
+    /// Register a new pending async operation (file I/O, network, etc.)
+    pub fn add_pending_operation(self: *Runtime) void {
+        self.pending_operations += 1;
+    }
+
+    /// Mark an async operation as complete
+    pub fn complete_pending_operation(self: *Runtime) void {
+        std.debug.assert(self.pending_operations > 0); // catch double-completion bugs
+        self.pending_operations -= 1;
     }
 
     fn schedule_js_timer(
@@ -190,9 +229,9 @@ pub const Runtime = struct {
         }
     }
 
-    /// Runs the event loop in blocking mode until all timers complete.
+    /// Runs the event loop in blocking mode until all timers and pending operations complete.
     /// Fires due timers, arms the driver, and blocks on libxev until the next timer.
-    /// Returns when no timers remain or `stop()` is called.
+    /// Returns when no timers or pending operations remain, or `stop()` is called.
     pub fn run(self: *Runtime) void {
         self.running = true;
 
@@ -200,8 +239,14 @@ pub const Runtime = struct {
             // Drain already-due timers
             self.fire_due(self.get_now_ns()) catch {};
 
-            // Exit if no more timers
-            if (self.scheduler.count() == 0) break;
+            // Exit if no more timers AND no pending operations
+            if (self.scheduler.count() == 0 and self.pending_operations == 0) break;
+
+            // If we have pending operations but no timers, run loop once for I/O
+            if (self.scheduler.count() == 0) {
+                self.loop.run(.once) catch {};
+                continue;
+            }
 
             // Arm for next timer
             const maybe_delay = self.arm_driver();
@@ -216,9 +261,9 @@ pub const Runtime = struct {
             // Block for one completion
             self.loop.run(.once) catch {};
 
-            // Drain again and exit if empty
+            // Drain again and exit if both timers and operations are done
             self.fire_due(self.get_now_ns()) catch {};
-            if (self.scheduler.count() == 0) break;
+            if (self.scheduler.count() == 0 and self.pending_operations == 0) break;
         }
 
         self.running = false;
@@ -286,7 +331,7 @@ pub const Runtime = struct {
         self.driver_completion = .{};
         const delay_ms = ns_to_ms_ceil(delay_ns);
         self.driver.run(
-            self.loop,
+            &self.loop,
             &self.driver_completion,
             delay_ms,
             Runtime,
@@ -715,6 +760,7 @@ pub const Runtime = struct {
     pub fn install_globals(self: *Runtime) !void {
         try self.install_console();
         try self.install_timers();
+        try zap.install_zap_global(self.engine);
     }
 };
 
@@ -725,10 +771,7 @@ test "setTimeout fires callback once" {
     var engine = Engine.init();
     defer engine.deinit();
 
-    var loop = try xev.Loop.init(.{});
-    defer loop.deinit();
-
-    var runtime = try Runtime.init(testing.allocator, &loop, &engine);
+    var runtime = try Runtime.init(testing.allocator, &engine);
     defer runtime.deinit();
 
     try runtime.install_globals();
@@ -760,10 +803,7 @@ test "setTimeout passes arguments to callback" {
     var engine = Engine.init();
     defer engine.deinit();
 
-    var loop = try xev.Loop.init(.{});
-    defer loop.deinit();
-
-    var runtime = try Runtime.init(testing.allocator, &loop, &engine);
+    var runtime = try Runtime.init(testing.allocator, &engine);
     defer runtime.deinit();
 
     try runtime.install_globals();
@@ -794,10 +834,7 @@ test "clearTimeout cancels timer" {
     var engine = Engine.init();
     defer engine.deinit();
 
-    var loop = try xev.Loop.init(.{});
-    defer loop.deinit();
-
-    var runtime = try Runtime.init(testing.allocator, &loop, &engine);
+    var runtime = try Runtime.init(testing.allocator, &engine);
     defer runtime.deinit();
 
     try runtime.install_globals();
@@ -826,10 +863,7 @@ test "setInterval fires repeatedly" {
     var engine = Engine.init();
     defer engine.deinit();
 
-    var loop = try xev.Loop.init(.{});
-    defer loop.deinit();
-
-    var runtime = try Runtime.init(testing.allocator, &loop, &engine);
+    var runtime = try Runtime.init(testing.allocator, &engine);
     defer runtime.deinit();
 
     try runtime.install_globals();
@@ -864,10 +898,7 @@ test "clearInterval stops repeating timer" {
     var engine = Engine.init();
     defer engine.deinit();
 
-    var loop = try xev.Loop.init(.{});
-    defer loop.deinit();
-
-    var runtime = try Runtime.init(testing.allocator, &loop, &engine);
+    var runtime = try Runtime.init(testing.allocator, &engine);
     defer runtime.deinit();
 
     try runtime.install_globals();
@@ -900,10 +931,7 @@ test "exception in callback doesn't crash runtime" {
     var engine = Engine.init();
     defer engine.deinit();
 
-    var loop = try xev.Loop.init(.{});
-    defer loop.deinit();
-
-    var runtime = try Runtime.init(testing.allocator, &loop, &engine);
+    var runtime = try Runtime.init(testing.allocator, &engine);
     defer runtime.deinit();
 
     try runtime.install_globals();
@@ -941,10 +969,7 @@ test "cancel during callback execution" {
     var engine = Engine.init();
     defer engine.deinit();
 
-    var loop = try xev.Loop.init(.{});
-    defer loop.deinit();
-
-    var runtime = try Runtime.init(testing.allocator, &loop, &engine);
+    var runtime = try Runtime.init(testing.allocator, &engine);
     defer runtime.deinit();
 
     try runtime.install_globals();
@@ -979,10 +1004,7 @@ test "multiple timers with different delays" {
     var engine = Engine.init();
     defer engine.deinit();
 
-    var loop = try xev.Loop.init(.{});
-    defer loop.deinit();
-
-    var runtime = try Runtime.init(testing.allocator, &loop, &engine);
+    var runtime = try Runtime.init(testing.allocator, &engine);
     defer runtime.deinit();
 
     try runtime.install_globals();
@@ -1022,10 +1044,7 @@ test "GC protection for multiple timers" {
     var engine = Engine.init();
     defer engine.deinit();
 
-    var loop = try xev.Loop.init(.{});
-    defer loop.deinit();
-
-    var runtime = try Runtime.init(testing.allocator, &loop, &engine);
+    var runtime = try Runtime.init(testing.allocator, &engine);
     defer runtime.deinit();
 
     try runtime.install_globals();

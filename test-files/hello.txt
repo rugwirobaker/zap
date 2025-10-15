@@ -1,0 +1,3 @@
+Hello from Zap!
+This is a test file for async file I/O.
+Testing text(), arrayBuffer(), and bytes() methods.

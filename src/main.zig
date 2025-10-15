@@ -22,10 +22,7 @@ pub fn main() !void {
     var engine = Engine.init();
     defer engine.deinit();
 
-    var loop = try xev.Loop.init(.{});
-    defer loop.deinit();
-
-    var runtime = try Runtime.init(gpa_allocator, &loop, &engine);
+    var runtime = try Runtime.init(gpa_allocator, &engine);
     defer runtime.deinit();
 
     try runtime.install_globals();

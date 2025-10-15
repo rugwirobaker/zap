@@ -2,6 +2,7 @@ const std = @import("std");
 
 pub const c = @cImport({
     @cInclude("JavaScriptCore/JavaScript.h");
+    @cInclude("JavaScriptCore/JSTypedArray.h");
 });
 
 pub const JSErrorCode = enum(u8) {
