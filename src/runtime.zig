@@ -47,6 +47,7 @@ pub const Runtime = struct {
     driver_due_ns: u64,
     running: bool,
     invoke_counter: usize,
+    console_buffer: []u8,
 
     /// Creates a new Runtime with the given allocator, event loop, and JavaScript engine.
     /// The runtime is ready to schedule timers after calling `install_globals()`.
@@ -61,6 +62,10 @@ pub const Runtime = struct {
 
         const scheduler = try Scheduler.init(allocator, now_ctx);
 
+        // Allocate reusable buffer for console.log string conversions
+        // 16KB should handle most log messages without syscalls
+        const console_buffer = try allocator.alloc(u8, 16384);
+
         self.* = .{
             .allocator = allocator,
             .loop = loop,
@@ -74,6 +79,7 @@ pub const Runtime = struct {
             .driver_due_ns = 0,
             .running = false,
             .invoke_counter = 0,
+            .console_buffer = console_buffer,
         };
 
         return self;
@@ -96,6 +102,9 @@ pub const Runtime = struct {
 
         // Assert no GC leaks
         std.debug.assert(self.protected_count == 0);
+
+        // Free console buffer
+        self.allocator.free(self.console_buffer);
 
         self.scheduler.deinit();
         self.allocator.destroy(self);
@@ -454,8 +463,8 @@ pub const Runtime = struct {
             return c.JSValueMakeUndefined(ctx);
         };
 
-        var arena = std.heap.ArenaAllocator.init(runtime.allocator);
-        defer arena.deinit();
+        // Use reusable buffer pool to avoid mmap/munmap syscalls
+        var fba = std.heap.FixedBufferAllocator.init(runtime.console_buffer);
 
         var buf: [4096]u8 = undefined;
         var stdout_writer = std.fs.File.stdout().writer(&buf);
@@ -466,7 +475,7 @@ pub const Runtime = struct {
             if (!first) _ = w.writeAll(" ") catch {};
             first = false;
             if (argv[i] != null) {
-                Engine.write_value(ctx, w, arena.allocator(), argv[i]);
+                Engine.write_value(ctx, w, fba.allocator(), argv[i]);
             }
         }
         _ = w.writeByte('\n') catch {};

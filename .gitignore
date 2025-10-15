@@ -1,4 +1,7 @@
 zig-out
 .zig-cache
 prompt.md
+commit.md
+perf
+strace
 CLAUDE.md

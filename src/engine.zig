@@ -125,6 +125,7 @@ pub const Engine = struct {
     }
 
     /// Write a JavaScript value's string representation to the given writer.
+    /// Optimized with fast paths for primitive types to avoid expensive JSC conversions.
     /// Writes "[unprintable]" if conversion fails.
     /// Params:
     /// - ctx: JSContextRef for string conversion.
@@ -132,6 +133,42 @@ pub const Engine = struct {
     /// - alloc: allocator used for temporary string conversion.
     /// - v: JSValueRef to convert and write.
     pub fn write_value(ctx: c.JSContextRef, w: anytype, alloc: std.mem.Allocator, v: c.JSValueRef) void {
+        // Fast path: undefined
+        if (c.JSValueIsUndefined(ctx, v)) {
+            _ = w.writeAll("undefined") catch {};
+            return;
+        }
+
+        // Fast path: null
+        if (c.JSValueIsNull(ctx, v)) {
+            _ = w.writeAll("null") catch {};
+            return;
+        }
+
+        // Fast path: boolean
+        if (c.JSValueIsBoolean(ctx, v)) {
+            const b = c.JSValueToBoolean(ctx, v);
+            if (b) {
+                _ = w.writeAll("true") catch {};
+            } else {
+                _ = w.writeAll("false") catch {};
+            }
+            return;
+        }
+
+        // Fast path: number
+        if (c.JSValueIsNumber(ctx, v)) {
+            var ex: c.JSValueRef = null;
+            const n = c.JSValueToNumber(ctx, v, &ex);
+            if (ex == null) {
+                // Format number directly without JSC string conversion
+                _ = w.print("{d}", .{n}) catch {};
+                return;
+            }
+            // Fall through on exception
+        }
+
+        // Slow path: strings, objects, arrays (requires JSC string conversion)
         if (value_to_utf8_alloc(alloc, ctx, v)) |s| {
             defer alloc.free(s);
             _ = w.writeAll(s) catch {};
