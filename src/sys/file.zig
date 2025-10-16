@@ -1,3 +1,20 @@
+//! File I/O API implementation for Zap runtime.
+//!
+//! This module implements a Bun.file-compatible API for JavaScript file operations:
+//! - Zap.file(path) - Creates ZapFile objects with lazy loading
+//! - Zap.write(destination, data) - Writes data to files asynchronously
+//! - ZapFile properties: size, type, name, lastModified
+//! - ZapFile methods: text(), arrayBuffer(), bytes(), exists()
+//!
+//! All file operations use libxev's async I/O with proper Promise integration.
+//! Read operations use zero-copy buffer transfer to JavaScript (via ArrayBuffer/TypedArray).
+//! Write operations support multiple input types: string, ArrayBuffer, TypedArray, ZapFile.
+//!
+//! Implementation follows libxev's Completion/Callback model:
+//! - Each operation creates a context (FileReadContext/FileWriteContext)
+//! - Context holds Promise resolvers, file descriptor, buffer, and xev primitives
+//! - Completion callbacks resolve/reject promises and handle cleanup
+
 const std = @import("std");
 const bindings = @import("../bindings.zig");
 const c = bindings.c;
@@ -6,13 +23,15 @@ const JSErrorCode = bindings.JSErrorCode;
 const xev = @import("xev");
 const Runtime = @import("../runtime.zig").Runtime;
 
-/// Private data stored in ZapFile objects
-const ZapFileData = struct {
+/// Handle to a file - private data stored in ZapFile objects.
+/// Stores path and runtime reference for lazy file operations.
+const FileHandle = struct {
     path: []const u8,
     allocator: std.mem.Allocator,
     runtime: *Runtime,
 
-    fn deinit(self: *ZapFileData) void {
+    /// Cleans up file handle, freeing path memory.
+    fn deinit(self: *FileHandle) void {
         self.allocator.free(self.path);
         self.allocator.destroy(self);
     }
@@ -43,9 +62,8 @@ fn get_mime_type(path: []const u8) [:0]const u8 {
 }
 
 /// Context for async file read operations
-const FileReadContext = struct {
+pub const FileReadContext = struct {
     runtime: *Runtime,
-    engine: *Engine,
     promise_resolve: c.JSObjectRef,
     promise_reject: c.JSObjectRef,
     path: []u8,
@@ -55,9 +73,37 @@ const FileReadContext = struct {
     xev_file: xev.File,
     completion: xev.Completion,
 
+    fn get_engine(self: *const FileReadContext) *Engine {
+        return self.runtime.engine;
+    }
+
     fn deinit(self: *FileReadContext) void {
         const allocator = self.runtime.allocator;
         allocator.free(self.path);
+        allocator.destroy(self);
+    }
+};
+
+/// Context for async file write operations
+pub const FileWriteContext = struct {
+    runtime: *Runtime,
+    promise_resolve: c.JSObjectRef,
+    promise_reject: c.JSObjectRef,
+    dest_path: []u8,
+    data_buffer: []u8, // Data to write (owned, will be freed)
+    file_fd: std.posix.fd_t, // File descriptor to close after write
+    xev_file: xev.File,
+    completion: xev.Completion,
+    bytes_written: usize,
+
+    fn get_engine(self: *const FileWriteContext) *Engine {
+        return self.runtime.engine;
+    }
+
+    fn deinit(self: *FileWriteContext) void {
+        const allocator = self.runtime.allocator;
+        allocator.free(self.dest_path);
+        allocator.free(self.data_buffer);
         allocator.destroy(self);
     }
 };
@@ -72,8 +118,67 @@ fn bytes_deallocator(bytes: ?*anyopaque, deallocator_context: ?*anyopaque) callc
     }
 }
 
+/// Completion callback for async file write operations
+pub fn file_write_complete(
+    userdata: ?*FileWriteContext,
+    loop: *xev.Loop,
+    comp: *xev.Completion,
+    file: xev.File,
+    buffer: xev.WriteBuffer,
+    result: xev.WriteError!usize,
+) xev.CallbackAction {
+    _ = loop;
+    _ = comp;
+    _ = file;
+    _ = buffer;
+
+    const ctx = userdata.?;
+    const runtime = ctx.runtime;
+    const engine = ctx.get_engine();
+    const jsc_ctx = engine.ctx;
+
+    defer {
+        // Close file descriptor
+        std.posix.close(ctx.file_fd);
+
+        // Unprotect Promise resolve/reject from GC
+        c.JSValueUnprotect(jsc_ctx, ctx.promise_resolve);
+        c.JSValueUnprotect(jsc_ctx, ctx.promise_reject);
+        runtime.protected_count -= 2;
+
+        // Clean up context
+        ctx.deinit();
+    }
+
+    // Handle write result
+    if (result) |bytes_written| {
+        // Success - resolve with bytes written count
+        const count_value = c.JSValueMakeNumber(jsc_ctx, @floatFromInt(bytes_written));
+        _ = engine.resolve_promise(runtime.allocator, ctx.promise_resolve, count_value) catch {};
+    } else |_| {
+        // Error writing file
+        const error_msg = "Failed to write file";
+        const js_err = engine.create_error(
+            runtime.allocator,
+            .@"error",
+            error_msg,
+        ) catch {
+            // Failed to create error, use string fallback
+            const s = c.JSStringCreateWithUTF8CString(error_msg);
+            defer c.JSStringRelease(s);
+            const err_val = c.JSValueMakeString(jsc_ctx, s);
+            _ = engine.reject_promise(runtime.allocator, ctx.promise_reject, err_val) catch {};
+            return .disarm;
+        };
+
+        _ = engine.reject_promise(runtime.allocator, ctx.promise_reject, js_err) catch {};
+    }
+
+    return .disarm;
+}
+
 /// Completion callback for async file read operations
-fn file_read_complete(
+pub fn file_read_complete(
     userdata: ?*FileReadContext,
     loop: *xev.Loop,
     comp: *xev.Completion,
@@ -88,7 +193,7 @@ fn file_read_complete(
 
     const ctx = userdata.?;
     const runtime = ctx.runtime;
-    const engine = ctx.engine;
+    const engine = ctx.get_engine();
     const jsc_ctx = engine.ctx;
 
     defer {
@@ -99,9 +204,6 @@ fn file_read_complete(
         c.JSValueUnprotect(jsc_ctx, ctx.promise_resolve);
         c.JSValueUnprotect(jsc_ctx, ctx.promise_reject);
         runtime.protected_count -= 2;
-
-        // Mark operation as complete
-        runtime.complete_pending_operation();
 
         // Clean up context
         ctx.deinit();
@@ -248,7 +350,7 @@ fn size_getter(
         return c.JSValueMakeUndefined(ctx);
     }
 
-    const data: *ZapFileData = @ptrCast(@alignCast(data_ptr));
+    const data: *FileHandle = @ptrCast(@alignCast(data_ptr));
 
     // Open and stat the file
     const file = std.fs.cwd().openFile(data.path, .{}) catch |err| {
@@ -282,7 +384,7 @@ fn type_getter(
         return c.JSValueMakeUndefined(ctx);
     }
 
-    const data: *ZapFileData = @ptrCast(@alignCast(data_ptr));
+    const data: *FileHandle = @ptrCast(@alignCast(data_ptr));
     const mime_type = get_mime_type(data.path);
 
     const s = c.JSStringCreateWithUTF8CString(mime_type);
@@ -302,7 +404,7 @@ fn name_getter(
         return c.JSValueMakeUndefined(ctx);
     }
 
-    const data: *ZapFileData = @ptrCast(@alignCast(data_ptr));
+    const data: *FileHandle = @ptrCast(@alignCast(data_ptr));
     const basename = std.fs.path.basename(data.path);
 
     const s = c.JSStringCreateWithUTF8CString(basename.ptr);
@@ -323,7 +425,7 @@ fn lastModified_getter(
         return c.JSValueMakeUndefined(ctx);
     }
 
-    const data: *ZapFileData = @ptrCast(@alignCast(data_ptr));
+    const data: *FileHandle = @ptrCast(@alignCast(data_ptr));
 
     // Open and stat the file
     const file = std.fs.cwd().openFile(data.path, .{}) catch |err| {
@@ -361,7 +463,7 @@ fn text_callback(
         exception.* = make_error(ctx, "Internal error: missing file data");
         return c.JSValueMakeUndefined(ctx);
     }
-    const data: *ZapFileData = @ptrCast(@alignCast(data_ptr));
+    const data: *FileHandle = @ptrCast(@alignCast(data_ptr));
     return initiate_file_read(ctx, data, .text, exception);
 }
 
@@ -379,7 +481,7 @@ fn array_buffer_callback(
         exception.* = make_error(ctx, "Internal error: missing file data");
         return c.JSValueMakeUndefined(ctx);
     }
-    const data: *ZapFileData = @ptrCast(@alignCast(data_ptr));
+    const data: *FileHandle = @ptrCast(@alignCast(data_ptr));
     return initiate_file_read(ctx, data, .array_buffer, exception);
 }
 
@@ -397,14 +499,57 @@ fn bytes_callback(
         exception.* = make_error(ctx, "Internal error: missing file data");
         return c.JSValueMakeUndefined(ctx);
     }
-    const data: *ZapFileData = @ptrCast(@alignCast(data_ptr));
+    const data: *FileHandle = @ptrCast(@alignCast(data_ptr));
     return initiate_file_read(ctx, data, .bytes, exception);
+}
+
+/// file.exists() - check if file exists (returns Promise<boolean>)
+fn exists_callback(
+    ctx: c.JSContextRef,
+    _: c.JSObjectRef,
+    this_object: c.JSObjectRef,
+    _: usize,
+    _: [*c]const c.JSValueRef,
+    exception: [*c]c.JSValueRef,
+) callconv(.c) c.JSValueRef {
+    const data_ptr = c.JSObjectGetPrivate(this_object);
+    if (data_ptr == null) {
+        exception.* = make_error(ctx, "Internal error: missing file data");
+        return c.JSValueMakeUndefined(ctx);
+    }
+    const data: *FileHandle = @ptrCast(@alignCast(data_ptr));
+    const runtime = data.runtime;
+    const engine = runtime.engine;
+
+    // Create Promise
+    const deferred = engine.create_deferred_promise(runtime.allocator) catch {
+        exception.* = make_error(ctx, "Failed to create Promise");
+        return c.JSValueMakeUndefined(ctx);
+    };
+
+    // Check file existence synchronously (stat is fast)
+    const exists = blk: {
+        const file = std.fs.cwd().openFile(data.path, .{}) catch {
+            break :blk false;
+        };
+        file.close();
+        break :blk true;
+    };
+
+    // Resolve immediately with boolean result
+    const result = c.JSValueMakeBoolean(ctx, exists);
+    _ = engine.resolve_promise(runtime.allocator, deferred.resolve, result) catch {
+        exception.* = make_error(ctx, "Failed to resolve Promise");
+        return c.JSValueMakeUndefined(ctx);
+    };
+
+    return deferred.promise;
 }
 
 /// Common helper to initiate async file read
 fn initiate_file_read(
     ctx: c.JSContextRef,
-    data: *ZapFileData,
+    data: *FileHandle,
     read_type: @TypeOf(@as(FileReadContext, undefined).read_type),
     exception: [*c]c.JSValueRef,
 ) c.JSValueRef {
@@ -476,7 +621,6 @@ fn initiate_file_read(
 
     read_ctx.* = .{
         .runtime = runtime,
-        .engine = engine,
         .promise_resolve = deferred.resolve,
         .promise_reject = deferred.reject,
         .path = path_copy,
@@ -487,18 +631,8 @@ fn initiate_file_read(
         .completion = .{},
     };
 
-    // Register pending file operation
-    runtime.add_pending_operation();
-
-    // Submit async read
-    read_ctx.xev_file.read(
-        &runtime.loop,
-        &read_ctx.completion,
-        .{ .slice = buffer },
-        FileReadContext,
-        read_ctx,
-        file_read_complete,
-    );
+    // Submit async read via centralized Runtime method
+    runtime.submit_file_read(read_ctx);
 
     return deferred.promise;
 }
@@ -522,7 +656,7 @@ fn make_error(ctx: c.JSContextRef, message: [:0]const u8) c.JSValueRef {
 fn finalize_file(object: c.JSObjectRef) callconv(.c) void {
     const data_ptr = c.JSObjectGetPrivate(object);
     if (data_ptr != null) {
-        const data: *ZapFileData = @ptrCast(@alignCast(data_ptr));
+        const data: *FileHandle = @ptrCast(@alignCast(data_ptr));
         data.deinit();
     }
 }
@@ -576,6 +710,11 @@ const zap_file_functions = [_]c.JSStaticFunction{
     .{
         .name = "bytes",
         .callAsFunction = bytes_callback,
+        .attributes = c.kJSPropertyAttributeReadOnly | c.kJSPropertyAttributeDontDelete,
+    },
+    .{
+        .name = "exists",
+        .callAsFunction = exists_callback,
         .attributes = c.kJSPropertyAttributeReadOnly | c.kJSPropertyAttributeDontDelete,
     },
     .{
@@ -660,8 +799,8 @@ fn zap_file_callback(
     const len = c.JSStringGetUTF8CString(s, buf.ptr, max);
     const path_slice = buf[0 .. len - 1]; // exclude null terminator
 
-    // Allocate file data
-    const data = std.heap.c_allocator.create(ZapFileData) catch {
+    // Allocate file handle
+    const data = std.heap.c_allocator.create(FileHandle) catch {
         exception.* = make_error(ctx, "Out of memory");
         return c.JSValueMakeUndefined(ctx);
     };
@@ -694,29 +833,245 @@ fn zap_file_callback(
     return file_obj;
 }
 
-/// Install Zap global object with file() method and version properties
-pub fn install_zap_global(engine: *Engine) !void {
-    const ctx = engine.ctx;
+/// Zap.write(destination, data) function
+fn zap_write_callback(
+    ctx: c.JSContextRef,
+    _: c.JSObjectRef,
+    _: c.JSObjectRef,
+    argc: usize,
+    argv: [*c]const c.JSValueRef,
+    exception: [*c]c.JSValueRef,
+) callconv(.c) c.JSValueRef {
+    if (argc < 2) {
+        exception.* = make_error(ctx, "Zap.write() requires destination and data arguments");
+        return c.JSValueMakeUndefined(ctx);
+    }
 
-    // Create Zap object
-    const zap_obj = engine.create_object();
+    // Get runtime from context
+    const runtime = get_runtime_from_context(ctx) orelse {
+        exception.* = make_error(ctx, "Runtime not available");
+        return c.JSValueMakeUndefined(ctx);
+    };
 
+    // Parse destination argument (string path or ZapFile)
+    const dest_path = blk: {
+        // Check if it's a ZapFile object
+        if (c.JSValueIsObject(ctx, argv[0])) {
+            var ex: c.JSValueRef = null;
+            const obj = c.JSValueToObject(ctx, argv[0], &ex);
+            if (ex == null and obj != null) {
+                const data_ptr = c.JSObjectGetPrivate(obj);
+                if (data_ptr != null) {
+                    const data: *FileHandle = @ptrCast(@alignCast(data_ptr));
+                    // Duplicate the path
+                    break :blk runtime.allocator.dupe(u8, data.path) catch {
+                        exception.* = make_error(ctx, "Out of memory");
+                        return c.JSValueMakeUndefined(ctx);
+                    };
+                }
+            }
+        }
+
+        // Try as string path
+        var ex: c.JSValueRef = null;
+        const s = c.JSValueToStringCopy(ctx, argv[0], &ex);
+        if (ex != null or s == null) {
+            exception.* = make_error(ctx, "Destination must be a string path or ZapFile");
+            return c.JSValueMakeUndefined(ctx);
+        }
+        defer c.JSStringRelease(s);
+
+        const max = c.JSStringGetMaximumUTF8CStringSize(s);
+        var buf = std.heap.c_allocator.alloc(u8, max) catch {
+            exception.* = make_error(ctx, "Out of memory");
+            return c.JSValueMakeUndefined(ctx);
+        };
+        defer std.heap.c_allocator.free(buf);
+
+        const len = c.JSStringGetUTF8CString(s, buf.ptr, max);
+        const path_slice = buf[0 .. len - 1];
+
+        break :blk runtime.allocator.dupe(u8, path_slice) catch {
+            exception.* = make_error(ctx, "Out of memory");
+            return c.JSValueMakeUndefined(ctx);
+        };
+    };
+    errdefer runtime.allocator.free(dest_path);
+
+    // Parse data argument (string, ArrayBuffer, TypedArray, or ZapFile)
+    const data_buffer = blk: {
+        // Check if it's a string
+        if (c.JSValueIsString(ctx, argv[1])) {
+            var ex: c.JSValueRef = null;
+            const s = c.JSValueToStringCopy(ctx, argv[1], &ex);
+            if (ex != null or s == null) {
+                exception.* = make_error(ctx, "Failed to convert string data");
+                return c.JSValueMakeUndefined(ctx);
+            }
+            defer c.JSStringRelease(s);
+
+            const max = c.JSStringGetMaximumUTF8CStringSize(s);
+            const buf = runtime.allocator.alloc(u8, max) catch {
+                exception.* = make_error(ctx, "Out of memory");
+                return c.JSValueMakeUndefined(ctx);
+            };
+
+            const len = c.JSStringGetUTF8CString(s, buf.ptr, max);
+            const actual_len = len - 1; // exclude null terminator
+
+            // Reallocate to exact size to ensure proper free
+            const exact_buf = runtime.allocator.realloc(buf, actual_len) catch {
+                runtime.allocator.free(buf);
+                exception.* = make_error(ctx, "Out of memory");
+                return c.JSValueMakeUndefined(ctx);
+            };
+            break :blk exact_buf;
+        }
+
+        // Check if it's a TypedArray or ArrayBuffer
+        if (c.JSValueIsObject(ctx, argv[1])) {
+            var ex: c.JSValueRef = null;
+            const obj = c.JSValueToObject(ctx, argv[1], &ex);
+            if (ex != null or obj == null) {
+                exception.* = make_error(ctx, "Invalid data object");
+                return c.JSValueMakeUndefined(ctx);
+            }
+
+            // Try as TypedArray first
+            const typed_array_type = c.JSValueGetTypedArrayType(ctx, obj, &ex);
+            if (typed_array_type != c.kJSTypedArrayTypeNone) {
+                const byte_ptr = c.JSObjectGetTypedArrayBytesPtr(ctx, obj, &ex);
+                if (ex != null or byte_ptr == null) {
+                    exception.* = make_error(ctx, "Failed to get TypedArray bytes");
+                    return c.JSValueMakeUndefined(ctx);
+                }
+
+                const byte_len = c.JSObjectGetTypedArrayByteLength(ctx, obj, &ex);
+                if (ex != null) {
+                    exception.* = make_error(ctx, "Failed to get TypedArray length");
+                    return c.JSValueMakeUndefined(ctx);
+                }
+
+                // Copy the data
+                const bytes: [*]const u8 = @ptrCast(byte_ptr);
+                break :blk runtime.allocator.dupe(u8, bytes[0..byte_len]) catch {
+                    exception.* = make_error(ctx, "Out of memory");
+                    return c.JSValueMakeUndefined(ctx);
+                };
+            }
+
+            // Try as ArrayBuffer
+            const ab_ptr = c.JSObjectGetArrayBufferBytesPtr(ctx, obj, &ex);
+            if (ex == null and ab_ptr != null) {
+                const ab_len = c.JSObjectGetArrayBufferByteLength(ctx, obj, &ex);
+                if (ex == null) {
+                    const bytes: [*]const u8 = @ptrCast(ab_ptr);
+                    break :blk runtime.allocator.dupe(u8, bytes[0..ab_len]) catch {
+                        exception.* = make_error(ctx, "Out of memory");
+                        return c.JSValueMakeUndefined(ctx);
+                    };
+                }
+            }
+
+            // Check if it's a ZapFile - need to read it first
+            const data_ptr = c.JSObjectGetPrivate(obj);
+            if (data_ptr != null) {
+                const file_handle: *FileHandle = @ptrCast(@alignCast(data_ptr));
+
+                // Read the source file synchronously
+                const file = std.fs.cwd().openFile(file_handle.path, .{}) catch |err| {
+                    const msg = switch (err) {
+                        error.FileNotFound => "Source file not found",
+                        error.AccessDenied => "Permission denied reading source file",
+                        else => "Failed to open source file",
+                    };
+                    exception.* = make_error(ctx, msg);
+                    return c.JSValueMakeUndefined(ctx);
+                };
+                defer file.close();
+
+                const stat = file.stat() catch {
+                    exception.* = make_error(ctx, "Failed to stat source file");
+                    return c.JSValueMakeUndefined(ctx);
+                };
+
+                const contents = file.readToEndAlloc(runtime.allocator, stat.size) catch {
+                    exception.* = make_error(ctx, "Failed to read source file");
+                    return c.JSValueMakeUndefined(ctx);
+                };
+
+                break :blk contents;
+            }
+        }
+
+        exception.* = make_error(ctx, "Data must be a string, ArrayBuffer, TypedArray, or ZapFile");
+        return c.JSValueMakeUndefined(ctx);
+    };
+    errdefer runtime.allocator.free(data_buffer);
+
+    // Create Promise
+    const engine = runtime.engine;
+    const deferred = engine.create_deferred_promise(runtime.allocator) catch {
+        exception.* = make_error(ctx, "Failed to create Promise");
+        return c.JSValueMakeUndefined(ctx);
+    };
+
+    // Protect Promise resolve/reject
+    c.JSValueProtect(ctx, deferred.resolve);
+    c.JSValueProtect(ctx, deferred.reject);
+    runtime.protected_count += 2;
+
+    // Open/create destination file
+    const dest_file = std.fs.cwd().createFile(dest_path, .{}) catch |err| {
+        c.JSValueUnprotect(ctx, deferred.resolve);
+        c.JSValueUnprotect(ctx, deferred.reject);
+        runtime.protected_count -= 2;
+
+        const msg = switch (err) {
+            error.AccessDenied => "Permission denied writing to file",
+            error.NoSpaceLeft => "No space left on device",
+            else => "Failed to create file",
+        };
+        exception.* = make_error(ctx, msg);
+        return c.JSValueMakeUndefined(ctx);
+    };
+    const file_fd = dest_file.handle;
+
+    // Create write context
+    const write_ctx = runtime.allocator.create(FileWriteContext) catch {
+        c.JSValueUnprotect(ctx, deferred.resolve);
+        c.JSValueUnprotect(ctx, deferred.reject);
+        runtime.protected_count -= 2;
+        std.posix.close(file_fd);
+        exception.* = make_error(ctx, "Out of memory");
+        return c.JSValueMakeUndefined(ctx);
+    };
+
+    write_ctx.* = .{
+        .runtime = runtime,
+        .promise_resolve = deferred.resolve,
+        .promise_reject = deferred.reject,
+        .dest_path = dest_path,
+        .data_buffer = data_buffer,
+        .file_fd = file_fd,
+        .xev_file = xev.File.initFd(file_fd),
+        .completion = .{},
+        .bytes_written = 0,
+    };
+
+    // Submit async write via centralized Runtime method
+    runtime.submit_file_write(write_ctx);
+
+    return deferred.promise;
+}
+
+/// Install file I/O methods on the Zap global object
+pub fn install_file_io(engine: *Engine, zap_obj: c.JSObjectRef) !void {
     // Add Zap.file function
     const file_fn = engine.create_function("file", zap_file_callback);
     try engine.set_property(zap_obj, "file", file_fn, c.kJSPropertyAttributeReadOnly | c.kJSPropertyAttributeDontDelete);
 
-    // Add Zap.version property
-    const version = c.JSStringCreateWithUTF8CString("0.1.0");
-    defer c.JSStringRelease(version);
-    const version_value = c.JSValueMakeString(ctx, version);
-    try engine.set_property(zap_obj, "version", version_value, c.kJSPropertyAttributeReadOnly | c.kJSPropertyAttributeDontDelete);
-
-    // Add Zap.engine property
-    const engine_name = c.JSStringCreateWithUTF8CString("JavaScriptCore");
-    defer c.JSStringRelease(engine_name);
-    const engine_value = c.JSValueMakeString(ctx, engine_name);
-    try engine.set_property(zap_obj, "engine", engine_value, c.kJSPropertyAttributeReadOnly | c.kJSPropertyAttributeDontDelete);
-
-    // Set as global
-    try engine.set_global_object("Zap", zap_obj);
+    // Add Zap.write function
+    const write_fn = engine.create_function("write", zap_write_callback);
+    try engine.set_property(zap_obj, "write", write_fn, c.kJSPropertyAttributeReadOnly | c.kJSPropertyAttributeDontDelete);
 }

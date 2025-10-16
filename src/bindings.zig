@@ -60,3 +60,21 @@ pub fn js_err_name_from_code(code: JSErrorCode) [:0]const u8 {
         .@"error" => "Error",
     };
 }
+
+/// Convert a JSValueRef to u64, or null if not a valid positive number.
+pub fn js_value_to_u64(ctx: c.JSContextRef, value: c.JSValueRef) ?u64 {
+    if (!c.JSValueIsNumber(ctx, value)) return null;
+
+    var ex: c.JSValueRef = null;
+    const n = c.JSValueToNumber(ctx, value, &ex);
+    if (ex != null or n < 0) return null;
+
+    return @intFromFloat(n);
+}
+
+/// Set a JSC exception with a UTF-8 message.
+pub fn set_exception(ctx: c.JSContextRef, exception: [*c]c.JSValueRef, message: [:0]const u8) void {
+    const msg_str = c.JSStringCreateWithUTF8CString(message);
+    defer c.JSStringRelease(msg_str);
+    exception.* = c.JSValueMakeString(ctx, msg_str);
+}

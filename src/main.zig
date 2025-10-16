@@ -5,8 +5,8 @@ const Runtime = @import("runtime.zig").Runtime;
 
 // Test imports
 test {
-    _ = @import("scheduler.zig");
     _ = @import("runtime.zig");
+    _ = @import("timers.zig");
 }
 
 pub fn main() !void {
