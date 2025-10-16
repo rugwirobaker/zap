@@ -5,8 +5,8 @@ const Runtime = @import("runtime.zig").Runtime;
 
 // Test imports
 test {
-    _ = @import("runtime.zig");
     _ = @import("timers.zig");
+    _ = @import("engine.zig");
 }
 
 pub fn main() !void {
@@ -31,7 +31,13 @@ pub fn main() !void {
     defer std.process.argsFree(alloc, args);
 
     if (args.len >= 3 and std.mem.eql(u8, args[1], "run")) {
-        const source = try std.fs.cwd().readFileAlloc(alloc, args[2], 1 << 20);
+        const source = std.fs.cwd().readFileAlloc(alloc, args[2], 1 << 20) catch |err| {
+            if (err == error.FileNotFound) {
+                std.debug.print("error: File not found: {s}\n", .{args[2]});
+                std.process.exit(1);
+            }
+            return err;
+        };
         defer alloc.free(source);
         _ = engine.eval_script(alloc, source, args[2]) catch |err| {
             if (err == error.JSException) {
@@ -42,5 +48,10 @@ pub fn main() !void {
 
         // Run event loop until all timers complete
         runtime.run();
+
+        // Exit with error code if there were unhandled promise rejections
+        if (runtime.has_unhandled_rejections()) {
+            std.process.exit(1);
+        }
     }
 }

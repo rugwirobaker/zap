@@ -78,3 +78,18 @@ pub fn set_exception(ctx: c.JSContextRef, exception: [*c]c.JSValueRef, message: 
     defer c.JSStringRelease(msg_str);
     exception.* = c.JSValueMakeString(ctx, msg_str);
 }
+
+/// Create exception/error object from message
+pub fn exception_from(ctx: c.JSContextRef, message: [:0]const u8) c.JSValueRef {
+    const s = c.JSStringCreateWithUTF8CString(message);
+    defer c.JSStringRelease(s);
+    const msg_value = c.JSValueMakeString(ctx, s);
+
+    const args = [_]c.JSValueRef{msg_value};
+    var ex: c.JSValueRef = null;
+    const err = c.JSObjectMakeError(ctx, 1, &args, &ex);
+    if (ex != null or err == null) {
+        return msg_value; // Fallback to string
+    }
+    return err;
+}

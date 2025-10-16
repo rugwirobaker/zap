@@ -41,6 +41,7 @@ pub const Runtime = struct {
     running: bool,
     invoke_counter: usize,
     console_buffer: []u8,
+    unhandled_rejections: std.ArrayList(c.JSValueRef),
 
     /// Creates a new Runtime with the given allocator and JavaScript engine.
     /// Creates and owns an event loop configured with a threadpool for async file operations.
@@ -74,6 +75,7 @@ pub const Runtime = struct {
         self.running = false;
         self.invoke_counter = 0;
         self.console_buffer = console_buffer;
+        self.unhandled_rejections = std.ArrayList(c.JSValueRef){};
 
         return self;
     }
@@ -82,6 +84,13 @@ pub const Runtime = struct {
     /// Asserts that all GC-protected values have been properly released.
     /// Note: Timers manage their own cleanup via TimerContext.deinit()
     pub fn deinit(self: *Runtime) void {
+        // Unprotect any tracked unhandled rejections
+        for (self.unhandled_rejections.items) |rejection| {
+            c.JSValueUnprotect(self.engine.ctx, rejection);
+        }
+        self.protected_count -= self.unhandled_rejections.items.len;
+        self.unhandled_rejections.deinit(self.allocator);
+
         // Assert no GC leaks
         std.debug.assert(self.protected_count == 0);
 
@@ -104,6 +113,7 @@ pub const Runtime = struct {
     /// Runs the event loop in blocking mode until all operations complete.
     /// Delegates to libxev's loop.run(.until_done) which handles all scheduling.
     /// Returns when no active completions remain, or `stop()` is called.
+    /// Reports any unhandled promise rejections to stderr before returning.
     pub fn run(self: *Runtime) void {
         self.running = true;
 
@@ -112,6 +122,9 @@ pub const Runtime = struct {
         self.loop.run(.until_done) catch {};
 
         self.running = false;
+
+        // Report any unhandled promise rejections that occurred
+        self.report_unhandled_rejections();
     }
 
     /// Performs a single non-blocking iteration of the event loop.
@@ -131,6 +144,43 @@ pub const Runtime = struct {
     pub fn stop(self: *Runtime) void {
         self.running = false;
         self.loop.stop(); // Signal the loop to exit
+    }
+
+    /// Track an unhandled promise rejection.
+    /// Called from JavaScript unhandledrejection event handler.
+    /// Protects the rejection value from GC so it can be reported later.
+    pub fn track_unhandled_rejection(self: *Runtime, rejection: c.JSValueRef) void {
+        c.JSValueProtect(self.engine.ctx, rejection);
+        self.protected_count += 1;
+        self.unhandled_rejections.append(self.allocator, rejection) catch {
+            // If append fails, unprotect and continue
+            c.JSValueUnprotect(self.engine.ctx, rejection);
+            self.protected_count -= 1;
+        };
+    }
+
+    /// Check if there are any unhandled promise rejections.
+    /// Used by main() to determine exit code.
+    pub fn has_unhandled_rejections(self: *Runtime) bool {
+        return self.unhandled_rejections.items.len > 0;
+    }
+
+    /// Report all unhandled promise rejections to stderr.
+    /// Called at the end of run() before returning.
+    pub fn report_unhandled_rejections(self: *Runtime) void {
+        if (self.unhandled_rejections.items.len == 0) return;
+
+        // Report each unhandled rejection
+        for (self.unhandled_rejections.items) |rejection| {
+            const info = self.engine.extract_exception(self.allocator, rejection);
+
+            var buf: [4096]u8 = undefined;
+            var bw = std.fs.File.stderr().writer(&buf);
+
+            _ = bw.interface.writeAll("\nerror: Unhandled promise rejection\n") catch {};
+            _ = self.engine.write_formatted_error(&bw.interface, self.allocator, info) catch {};
+            _ = bw.interface.flush() catch {};
+        }
     }
 
     /// Submit a timer operation to the event loop.
@@ -189,21 +239,21 @@ pub const Runtime = struct {
         );
     }
 
-    /// Submit a file write operation to the event loop.
-    /// This is the centralized method for all file write operations.
-    pub fn submit_file_write(self: *Runtime, ctx: *fs.FileWriteContext) void {
+    /// Submit a FileSink write operation to the event loop.
+    /// This is the centralized method for all FileSink write operations.
+    pub fn submit_file_sink_write(self: *Runtime, ctx: *fs.FileSinkWriteContext) void {
         const builtin = @import("builtin");
         if (comptime builtin.mode == .Debug) {
-            std.log.debug("submit_file_write: path={s}, bytes={d}", .{ ctx.dest_path, ctx.data_buffer.len });
+            std.log.debug("submit_file_sink_write: bytes={d}", .{ctx.data_buffer.len});
         }
 
         ctx.xev_file.write(
             &self.loop,
             &ctx.completion,
             .{ .slice = ctx.data_buffer },
-            fs.FileWriteContext,
+            fs.FileSinkWriteContext,
             ctx,
-            fs.file_write_complete,
+            fs.file_sink_write_complete,
         );
     }
 
@@ -251,6 +301,44 @@ pub const Runtime = struct {
         return @ptrCast(@alignCast(private_data));
     }
 
+    // Handler for unhandled promise rejections
+    fn unhandled_rejection_callback(
+        ctx: c.JSContextRef,
+        _: c.JSObjectRef,
+        _: c.JSObjectRef,
+        argc: usize,
+        argv: [*c]const c.JSValueRef,
+        _: [*c]c.JSValueRef,
+    ) callconv(.c) c.JSValueRef {
+        const runtime = get_runtime_from_context(ctx) orelse {
+            return c.JSValueMakeUndefined(ctx);
+        };
+
+        // Expect: handler(event) where event has .reason property
+        if (argc > 0 and argv[0] != null) {
+            // Try to extract event.reason
+            var ex: c.JSValueRef = null;
+            if (c.JSValueIsObject(ctx, argv[0])) {
+                const event_obj = c.JSValueToObject(ctx, argv[0], &ex);
+                if (ex == null and event_obj != null) {
+                    const prop_name = c.JSStringCreateWithUTF8CString("reason");
+                    defer c.JSStringRelease(prop_name);
+
+                    const reason = c.JSObjectGetProperty(ctx, event_obj, prop_name, &ex);
+                    if (ex == null and reason != null) {
+                        runtime.track_unhandled_rejection(reason);
+                        return c.JSValueMakeUndefined(ctx);
+                    }
+                }
+            }
+
+            // Fallback: if not an event object, treat first arg as the rejection reason
+            runtime.track_unhandled_rejection(argv[0]);
+        }
+
+        return c.JSValueMakeUndefined(ctx);
+    }
+
     // console.log(...args)
     fn console_log_callback(
         ctx: c.JSContextRef,
@@ -293,6 +381,85 @@ pub const Runtime = struct {
         const log_fn = self.engine.create_function("log", console_log_callback);
         try self.engine.set_property(console_obj, "log", log_fn, c.kJSPropertyAttributeReadOnly);
         try self.engine.set_global_object("console", console_obj);
+    }
+
+    /// Installs unhandled promise rejection tracking.
+    /// Uses a JavaScript polyfill to hook into promise rejections since JSC doesn't
+    /// provide direct C API for this. The polyfill tracks rejections and calls our
+    /// native handler when promises are rejected without a .catch() handler.
+    fn install_rejection_tracking(self: *Runtime) !void {
+        // Create native handler function
+        const handler_fn = self.engine.create_function("__zapTrackRejection__", unhandled_rejection_callback);
+        try self.engine.set_global_object("__zapTrackRejection__", handler_fn);
+
+        // Install JavaScript polyfill to track unhandled rejections
+        // Uses a simplified approach: mark all rejections as potentially unhandled,
+        // then check after one microtask if they still don't have handlers
+        const polyfill =
+            \\(() => {
+            \\  const rejections = new Map();
+            \\  const originalThen = Promise.prototype.then;
+            \\  const originalCatch = Promise.prototype.catch;
+            \\
+            \\  // Patch then() to mark promise as handled if rejection handler provided
+            \\  Promise.prototype.then = function(onFulfilled, onRejected) {
+            \\    if (onRejected) {
+            \\      rejections.delete(this);
+            \\    }
+            \\    const result = originalThen.call(this, onFulfilled, onRejected);
+            \\    // Track the returned promise too
+            \\    trackPromise(result);
+            \\    return result;
+            \\  };
+            \\
+            \\  // Patch catch() to mark promise as handled
+            \\  Promise.prototype.catch = function(onRejected) {
+            \\    rejections.delete(this);
+            \\    const result = originalCatch.call(this, onRejected);
+            \\    // Track the returned promise too
+            \\    trackPromise(result);
+            \\    return result;
+            \\  };
+            \\
+            \\  // Helper to track a promise for unhandled rejection
+            \\  function trackPromise(promise) {
+            \\    if (!promise || typeof promise.then !== 'function') return;
+            \\
+            \\    // Mark as potentially unhandled
+            \\    rejections.set(promise, null);
+            \\
+            \\    // Attach hidden handler to catch the actual rejection
+            \\    // Use original method to avoid infinite recursion
+            \\    originalThen.call(promise, null, (reason) => {
+            \\      if (rejections.has(promise)) {
+            \\        rejections.delete(promise);
+            \\        __zapTrackRejection__({ reason: reason });
+            \\      }
+            \\    });
+            \\  }
+            \\
+            \\  // Wrap Promise constructor
+            \\  const OriginalPromise = Promise;
+            \\  globalThis.Promise = function(executor) {
+            \\    const promise = new OriginalPromise(executor);
+            \\    trackPromise(promise);
+            \\    return promise;
+            \\  };
+            \\
+            \\  // Copy static methods and prototype
+            \\  Object.setPrototypeOf(globalThis.Promise, OriginalPromise);
+            \\  globalThis.Promise.prototype = OriginalPromise.prototype;
+            \\  Object.getOwnPropertyNames(OriginalPromise).forEach(name => {
+            \\    if (name !== 'prototype' && name !== 'length' && name !== 'name') {
+            \\      globalThis.Promise[name] = OriginalPromise[name];
+            \\    }
+            \\  });
+            \\})();
+        ;
+        _ = self.engine.eval_script(self.allocator, polyfill, "<rejection-tracking>") catch |err| {
+            std.debug.print("Warning: Failed to install rejection tracking: {}\n", .{err});
+            return;
+        };
     }
 
     /// Installs the Zap global object with runtime metadata and file I/O APIs.
@@ -341,5 +508,6 @@ pub const Runtime = struct {
         try self.install_console();
         try timers.install_timers(self);
         try self.install_zap_global();
+        try self.install_rejection_tracking();
     }
 };

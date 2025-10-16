@@ -1,83 +1,96 @@
-// Test Zap.write API
+// Test FileSink (file.writer()) API
 
 (async () => {
-    console.log("=== Zap.write Test ===\n");
+    console.log("=== FileSink Test ===\n");
 
-    // Test 1: Write string to file
-    console.log("Test 1: Write string to file");
-    const text = "Hello from Zap.write!";
-    const bytes1 = await Zap.write("/tmp/test-output-string.txt", text);
-    console.log("  Wrote", bytes1, "bytes");
+    // Test 1: Basic write and flush
+    console.log("Test 1: Basic write and flush");
+    const file1 = Zap.file("/tmp/test-writer-1.txt");
+    const writer1 = file1.writer();
+
+    const bytes1 = writer1.write("Line 1\n");
+    console.log("  Buffered:", bytes1, "bytes");
+
+    const bytes2 = writer1.write("Line 2\n");
+    console.log("  Buffered:", bytes2, "bytes");
+
+    const flushed = await writer1.flush();
+    console.log("  Flushed:", flushed, "bytes");
+
+    await writer1.end();
+    console.log("  File closed");
 
     // Verify by reading back
-    const read1 = await Zap.file("/tmp/test-output-string.txt").text();
+    const read1 = await Zap.file("/tmp/test-writer-1.txt").text();
     console.log("  Content:", read1);
-    console.log("  Match:", read1 === text ? "✓" : "✗");
+    console.log("  Match:", read1 === "Line 1\nLine 2\n" ? "✓" : "✗");
 
-    // Test 2: Write Uint8Array to file
-    console.log("\nTest 2: Write Uint8Array to file");
-    const data = new Uint8Array([72, 101, 108, 108, 111]); // "Hello"
-    const bytes2 = await Zap.write("/tmp/test-output-uint8.txt", data);
-    console.log("  Wrote", bytes2, "bytes");
+    // Test 2: Write with custom highWaterMark
+    console.log("\nTest 2: Custom highWaterMark");
+    const file2 = Zap.file("/tmp/test-writer-2.txt");
+    const writer2 = file2.writer({ highWaterMark: 16 });
 
-    const read2 = await Zap.file("/tmp/test-output-uint8.txt").text();
+    writer2.write("Small write\n");
+    const flushed2 = await writer2.end();
+    console.log("  Flushed on end:", flushed2, "bytes");
+
+    const read2 = await Zap.file("/tmp/test-writer-2.txt").text();
     console.log("  Content:", read2);
-    console.log("  Match:", read2 === "Hello" ? "✓" : "✗");
+    console.log("  Match:", read2 === "Small write\n" ? "✓" : "✗");
 
-    // Test 3: Write ArrayBuffer to file
-    console.log("\nTest 3: Write ArrayBuffer to file");
-    const encoder = new TextEncoder();
-    const encoded = encoder.encode("ArrayBuffer test");
-    const bytes3 = await Zap.write("/tmp/test-output-ab.txt", encoded.buffer);
-    console.log("  Wrote", bytes3, "bytes");
+    // Test 3: Write Uint8Array
+    console.log("\nTest 3: Write Uint8Array");
+    const file3 = Zap.file("/tmp/test-writer-3.txt");
+    const writer3 = file3.writer();
 
-    const read3 = await Zap.file("/tmp/test-output-ab.txt").text();
+    const data = new Uint8Array([72, 101, 108, 108, 111]); // "Hello"
+    writer3.write(data);
+    await writer3.end();
+
+    const read3 = await Zap.file("/tmp/test-writer-3.txt").text();
     console.log("  Content:", read3);
-    console.log("  Match:", read3 === "ArrayBuffer test" ? "✓" : "✗");
+    console.log("  Match:", read3 === "Hello" ? "✓" : "✗");
 
-    // Test 4: Copy file using ZapFile
-    console.log("\nTest 4: Copy file using ZapFile");
+    // Test 4: Multiple flushes
+    console.log("\nTest 4: Multiple flushes");
+    const file4 = Zap.file("/tmp/test-writer-4.txt");
+    const writer4 = file4.writer();
 
-    // First create a source file
-    await Zap.write("test-source.txt", "Source file content for copy test");
+    writer4.write("First ");
+    const flush1 = await writer4.flush();
+    console.log("  Flush 1:", flush1, "bytes");
 
-    // Now copy it
-    const sourceFile = Zap.file("/tmp/test-source.txt");
-    const bytes4 = await Zap.write("/tmp/test-copied.txt", sourceFile);
-    console.log("  Copied", bytes4, "bytes");
+    writer4.write("Second ");
+    const flush2 = await writer4.flush();
+    console.log("  Flush 2:", flush2, "bytes");
 
-    const read4 = await Zap.file("/tmp/test-copied.txt").text();
+    writer4.write("Third");
+    await writer4.end();
+
+    const read4 = await Zap.file("/tmp/test-writer-4.txt").text();
     console.log("  Content:", read4);
-    console.log(
-        "  Match:",
-        read4 === "Source file content for copy test" ? "✓" : "✗",
-    );
+    console.log("  Match:", read4 === "First Second Third" ? "✓" : "✗");
 
-    // Test 5: Write to ZapFile destination
-    console.log("\nTest 5: Write to ZapFile destination");
-    const destFile = Zap.file("/tmp/test-dest-file.txt");
-    const bytes5 = await Zap.write(destFile, "Writing to ZapFile destination");
-    console.log("  Wrote", bytes5, "bytes");
+    // Test 5: Empty flush
+    console.log("\nTest 5: Empty flush");
+    const file5 = Zap.file("/tmp/test-writer-5.txt");
+    const writer5 = file5.writer();
 
-    const read5 = await Zap.file("/tmp/test-dest-file.txt").text();
-    console.log("  Content:", read5);
-    console.log(
-        "  Match:",
-        read5 === "Writing to ZapFile destination" ? "✓" : "✗",
-    );
+    const emptyFlush = await writer5.flush();
+    console.log("  Empty flush returned:", emptyFlush, "bytes");
+    console.log("  Match:", emptyFlush === 0 ? "✓" : "✗");
 
-    // Test 6: file.exists() method
-    console.log("\nTest 6: file.exists() method");
-    const exists1 = await Zap.file("/tmp/test-output-string.txt").exists();
-    console.log("  test-output-string.txt exists:", exists1 ? "✓" : "✗");
+    await writer5.end();
 
-    const exists2 = await Zap.file("/tmp/nonexistent-file.txt").exists();
-    console.log("  nonexistent-file.txt exists:", !exists2 ? "✓" : "✗");
+    // Test 6: Error handling - write after close
+    console.log("\nTest 6: Error handling - write after close");
+    const file6 = Zap.file("/tmp/test-writer-6.txt");
+    const writer6 = file6.writer();
 
-    // Test 7: Error handling
-    console.log("\nTest 7: Error handling");
+    await writer6.end();
+
     try {
-        await Zap.write("/invalid/path/file.txt", "test");
+        writer6.write("This should fail");
         console.log("  ERROR: Should have thrown!");
     } catch (err) {
         console.log("  Correctly caught error:", err.message);

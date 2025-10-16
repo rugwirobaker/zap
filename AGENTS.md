@@ -10,9 +10,33 @@ A JavaScript runtime written in Zig for learning purposes.
 - Single test: `zig test <test-file>.zig`
 
 ## Architecture
-- Language: Zig
+- Language: Zig 0.15.1
 - Purpose: JavaScript runtime implementation
 - Project structure to be established
+
+### Zig 0.15.1 API Changes (Common Gotchas)
+
+**ArrayList API** (unmanaged by default):
+```zig
+// ❌ OLD (pre-0.15): std.ArrayList(T).init(allocator)
+// ✅ NEW (0.15+): std.ArrayList(T){}
+var list = std.ArrayList(T){};
+list.append(allocator, item) catch {};  // Pass allocator to methods
+list.deinit(allocator);                 // Pass allocator to deinit
+```
+
+**stderr/stdout API** (use std.fs.File):
+```zig
+// ❌ OLD: std.io.getStdErr()
+// ✅ NEW: std.fs.File.stderr()
+var buf: [4096]u8 = undefined;
+var bw = std.fs.File.stderr().writer(&buf);
+_ = bw.interface.writeAll("text") catch {};
+```
+
+References:
+- [ArrayList changes](https://ziggit.dev/t/arraylist-and-allocator-updating-code-to-0-15/12167)
+- [Zig 0.15.1 release notes](https://ziglang.org/download/0.15.1/release-notes.html#ArrayList-make-unmanaged-the-default)
 
 ## Ground Rules
 
