@@ -17,7 +17,7 @@ const xev = @import("xev");
 const Engine = @import("engine.zig").Engine;
 const bindings = @import("bindings.zig");
 const c = bindings.c;
-const fs = @import("sys/file.zig");
+const file = @import("sys/file.zig");
 const timers = @import("timers.zig");
 const TimerContext = timers.TimerContext;
 const TimerCancelContext = timers.TimerCancelContext;
@@ -40,7 +40,8 @@ pub const Runtime = struct {
     protected_count: usize,
     running: bool,
     invoke_counter: usize,
-    console_buffer: []u8,
+    stdout_buffer: [65536]u8,
+    stdout_writer: std.fs.File.Writer,
     unhandled_rejections: std.ArrayList(c.JSValueRef),
 
     /// Creates a new Runtime with the given allocator and JavaScript engine.
@@ -64,17 +65,14 @@ pub const Runtime = struct {
         self.loop = loop;
         errdefer self.loop.deinit();
 
-        // Allocate reusable buffer for console.log string conversions
-        // 16KB should handle most log messages without syscalls
-        const console_buffer = try allocator.alloc(u8, 16384);
-        errdefer allocator.free(console_buffer);
-
         self.allocator = allocator;
         self.engine = engine;
         self.protected_count = 0;
         self.running = false;
         self.invoke_counter = 0;
-        self.console_buffer = console_buffer;
+        self.stdout_buffer = undefined;
+        // Create persistent buffered writer for console.log
+        self.stdout_writer = std.fs.File.stdout().writer(&self.stdout_buffer);
         self.unhandled_rejections = std.ArrayList(c.JSValueRef){};
 
         return self;
@@ -84,6 +82,9 @@ pub const Runtime = struct {
     /// Asserts that all GC-protected values have been properly released.
     /// Note: Timers manage their own cleanup via TimerContext.deinit()
     pub fn deinit(self: *Runtime) void {
+        // Flush any remaining console output before cleanup
+        _ = self.stdout_writer.interface.flush() catch {};
+
         // Unprotect any tracked unhandled rejections
         for (self.unhandled_rejections.items) |rejection| {
             c.JSValueUnprotect(self.engine.ctx, rejection);
@@ -93,9 +94,6 @@ pub const Runtime = struct {
 
         // Assert no GC leaks
         std.debug.assert(self.protected_count == 0);
-
-        // Free console buffer
-        self.allocator.free(self.console_buffer);
 
         // Shutdown threadpool
         if (!self.threadpool_shutdown) {
@@ -122,6 +120,9 @@ pub const Runtime = struct {
         self.loop.run(.until_done) catch {};
 
         self.running = false;
+
+        // Flush console output after event loop completes
+        _ = self.stdout_writer.interface.flush() catch {};
 
         // Report any unhandled promise rejections that occurred
         self.report_unhandled_rejections();
@@ -223,7 +224,7 @@ pub const Runtime = struct {
 
     /// Submit a file read operation to the event loop.
     /// This is the centralized method for all file read operations.
-    pub fn submit_file_read(self: *Runtime, ctx: *fs.FileReadContext) void {
+    pub fn submit_file_read(self: *Runtime, ctx: *file.FileReadContext) void {
         const builtin = @import("builtin");
         if (comptime builtin.mode == .Debug) {
             std.log.debug("submit_file_read: path={s}", .{ctx.path});
@@ -233,15 +234,15 @@ pub const Runtime = struct {
             &self.loop,
             &ctx.completion,
             .{ .slice = ctx.buffer },
-            fs.FileReadContext,
+            file.FileReadContext,
             ctx,
-            fs.file_read_complete,
+            file.file_read_complete,
         );
     }
 
     /// Submit a FileSink write operation to the event loop.
     /// This is the centralized method for all FileSink write operations.
-    pub fn submit_file_sink_write(self: *Runtime, ctx: *fs.FileSinkWriteContext) void {
+    pub fn submit_file_sink_write(self: *Runtime, ctx: *file.FileSinkWriteContext) void {
         const builtin = @import("builtin");
         if (comptime builtin.mode == .Debug) {
             std.log.debug("submit_file_sink_write: bytes={d}", .{ctx.data_buffer.len});
@@ -251,9 +252,9 @@ pub const Runtime = struct {
             &self.loop,
             &ctx.completion,
             .{ .slice = ctx.data_buffer },
-            fs.FileSinkWriteContext,
+            file.FileSinkWriteContext,
             ctx,
-            fs.file_sink_write_complete,
+            file.file_sink_write_complete,
         );
     }
 
@@ -352,26 +353,19 @@ pub const Runtime = struct {
             return c.JSValueMakeUndefined(ctx);
         };
 
-        // Use reusable buffer pool to avoid mmap/munmap syscalls
-        var fba = std.heap.FixedBufferAllocator.init(runtime.console_buffer);
-
-        // Build output in stack buffer, then single write to avoid repeated stdout locks
-        var buf: [4096]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        // Write directly to buffered stdout (no intermediate buffer)
+        const w = &runtime.stdout_writer.interface;
         var first = true;
         var i: usize = 0;
         while (i < argc) : (i += 1) {
             if (!first) _ = w.writeAll(" ") catch {};
             first = false;
             if (argv[i] != null) {
-                Engine.write_value(ctx, w, fba.allocator(), argv[i]);
+                runtime.engine.write_value(w, argv[i]);
             }
         }
         _ = w.writeByte('\n') catch {};
 
-        // Single unbuffered write to stdout
-        _ = std.fs.File.stdout().writeAll(fbs.getWritten()) catch {};
         return c.JSValueMakeUndefined(ctx);
     }
 
@@ -482,7 +476,7 @@ pub const Runtime = struct {
         try self.engine.set_property(zap_obj, "engine", engine_value, c.kJSPropertyAttributeReadOnly | c.kJSPropertyAttributeDontDelete);
 
         // Install file I/O methods
-        try fs.install_file_io(self.engine, zap_obj);
+        try file.install_file_io(self.engine, zap_obj);
 
         // Set as global
         try self.engine.set_global_object("Zap", zap_obj);

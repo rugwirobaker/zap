@@ -419,7 +419,7 @@ pub fn install_timers(runtime: *Runtime) !void {
 test "setTimeout fires callback once" {
     const testing = std.testing;
 
-    var engine = Engine.init();
+    var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
 
     var runtime = try Runtime.init(testing.allocator, &engine);
@@ -451,7 +451,7 @@ test "setTimeout fires callback once" {
 test "setTimeout passes arguments to callback" {
     const testing = std.testing;
 
-    var engine = Engine.init();
+    var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
 
     var runtime = try Runtime.init(testing.allocator, &engine);
@@ -482,7 +482,7 @@ test "setTimeout passes arguments to callback" {
 test "clearTimeout cancels timer" {
     const testing = std.testing;
 
-    var engine = Engine.init();
+    var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
 
     var runtime = try Runtime.init(testing.allocator, &engine);
@@ -511,7 +511,7 @@ test "clearTimeout cancels timer" {
 test "setInterval fires repeatedly" {
     const testing = std.testing;
 
-    var engine = Engine.init();
+    var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
 
     var runtime = try Runtime.init(testing.allocator, &engine);
@@ -546,7 +546,7 @@ test "setInterval fires repeatedly" {
 test "clearInterval stops repeating timer" {
     const testing = std.testing;
 
-    var engine = Engine.init();
+    var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
 
     var runtime = try Runtime.init(testing.allocator, &engine);
@@ -579,7 +579,7 @@ test "clearInterval stops repeating timer" {
 test "exception in callback doesn't crash runtime" {
     const testing = std.testing;
 
-    var engine = Engine.init();
+    var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
 
     var runtime = try Runtime.init(testing.allocator, &engine);
@@ -617,7 +617,7 @@ test "exception in callback doesn't crash runtime" {
 test "cancel during callback execution" {
     const testing = std.testing;
 
-    var engine = Engine.init();
+    var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
 
     var runtime = try Runtime.init(testing.allocator, &engine);
@@ -652,7 +652,7 @@ test "cancel during callback execution" {
 test "multiple timers with different delays" {
     const testing = std.testing;
 
-    var engine = Engine.init();
+    var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
 
     var runtime = try Runtime.init(testing.allocator, &engine);
@@ -692,7 +692,7 @@ test "multiple timers with different delays" {
 test "GC protection for multiple timers" {
     const testing = std.testing;
 
-    var engine = Engine.init();
+    var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
 
     var runtime = try Runtime.init(testing.allocator, &engine);

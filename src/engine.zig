@@ -15,6 +15,21 @@ fn js_string_to_utf8_alloc(alloc: std.mem.Allocator, s: c.JSStringRef) ![]u8 {
     return buf[0 .. written - 1];
 }
 
+/// Like js_string_to_utf8_alloc but shrinks allocation to actual size.
+/// Use this with heap allocators to avoid GPA size mismatch complaints.
+fn js_string_to_utf8_alloc_shrink(alloc: std.mem.Allocator, s: c.JSStringRef) ![]u8 {
+    const max = c.JSStringGetMaximumUTF8CStringSize(s);
+    const buf = try alloc.alloc(u8, max);
+    const written = c.JSStringGetUTF8CString(s, buf.ptr, max);
+    const actual_len = written - 1;
+
+    // Shrink to actual size to avoid allocator complaints
+    if (actual_len < max) {
+        return alloc.realloc(buf, actual_len) catch buf[0..actual_len];
+    }
+    return buf[0..actual_len];
+}
+
 /// Convert a JavaScriptCore value to a UTF-8 string via JSValueToStringCopy.
 /// Returns: owned []u8 (allocated with alloc) containing the string representation.
 /// Errors: error.JSException if the conversion throws (e.g., user-defined toString).
@@ -25,6 +40,16 @@ fn value_to_utf8_alloc(alloc: std.mem.Allocator, ctx: c.JSContextRef, v: c.JSVal
     if (ex != null or str == null) return error.JSException;
     defer c.JSStringRelease(str);
     return js_string_to_utf8_alloc(alloc, str);
+}
+
+/// Like value_to_utf8_alloc but shrinks allocation to actual size.
+/// Use for heap allocators to avoid GPA size mismatch complaints.
+fn value_to_utf8_alloc_shrink(alloc: std.mem.Allocator, ctx: c.JSContextRef, v: c.JSValueRef) ![]u8 {
+    var ex: c.JSValueRef = null;
+    const str = c.JSValueToStringCopy(ctx, v, &ex);
+    if (ex != null or str == null) return error.JSException;
+    defer c.JSStringRelease(str);
+    return js_string_to_utf8_alloc_shrink(alloc, str);
 }
 
 /// Convert a JavaScriptCore value to a UTF-8 string, returning null on error.
@@ -95,15 +120,30 @@ pub const Engine = struct {
     /// Lifetime: valid from init() to deinit(). Not thread-safe; use on the creating thread.
     ctx: c.JSGlobalContextRef,
 
+    /// Allocator for Engine-owned resources.
+    allocator: std.mem.Allocator,
+
+    /// Reusable buffer for temporary JS value-to-string conversions.
+    /// Used by write_value() to avoid repeated allocations for string conversions.
+    /// 16KB buffer covers most common cases efficiently.
+    value_conversion_buffer: []u8,
+
     /// Create a new Engine with a fresh JSGlobalContextRef (isolated heap and global object).
     /// Returns: a ready-to-use Engine. Call deinit() to release resources.
-    pub fn init() Engine {
-        return .{ .ctx = c.JSGlobalContextCreate(null) };
+    pub fn init(allocator: std.mem.Allocator) !Engine {
+        // 16KB buffer for temporary string conversions
+        const buffer = try allocator.alloc(u8, 16 * 1024);
+        return .{
+            .ctx = c.JSGlobalContextCreate(null),
+            .allocator = allocator,
+            .value_conversion_buffer = buffer,
+        };
     }
 
-    /// Release the underlying JSGlobalContextRef.
+    /// Release the underlying JSGlobalContextRef and owned resources.
     /// After this call, previously obtained JSValueRef/JSObjectRef must no longer be used.
     pub fn deinit(self: *Engine) void {
+        self.allocator.free(self.value_conversion_buffer);
         c.JSGlobalContextRelease(self.ctx);
     }
 
@@ -128,11 +168,12 @@ pub const Engine = struct {
     /// Optimized with fast paths for primitive types to avoid expensive JSC conversions.
     /// Writes "[unprintable]" if conversion fails.
     /// Params:
-    /// - ctx: JSContextRef for string conversion.
+    /// - self: Engine pointer (provides ctx and conversion buffer).
     /// - w: writer interface to write to.
-    /// - alloc: allocator used for temporary string conversion.
     /// - v: JSValueRef to convert and write.
-    pub fn write_value(ctx: c.JSContextRef, w: anytype, alloc: std.mem.Allocator, v: c.JSValueRef) void {
+    pub fn write_value(self: *const Engine, w: anytype, v: c.JSValueRef) void {
+        const ctx = self.ctx;
+
         // Fast path: undefined
         if (c.JSValueIsUndefined(ctx, v)) {
             _ = w.writeAll("undefined") catch {};
@@ -169,11 +210,24 @@ pub const Engine = struct {
         }
 
         // Slow path: strings, objects, arrays (requires JSC string conversion)
+        // Try FBA first (fast path for strings <= 16KB), fall back to heap for larger
+        var fba = std.heap.FixedBufferAllocator.init(self.value_conversion_buffer);
+        const alloc = fba.allocator();
         if (value_to_utf8_alloc(alloc, ctx, v)) |s| {
             defer alloc.free(s);
             _ = w.writeAll(s) catch {};
-        } else |_| {
-            _ = w.writeAll("[unprintable]") catch {};
+        } else |err| {
+            if (err == error.OutOfMemory) {
+                // String too large for FBA, use heap with shrink
+                if (value_to_utf8_alloc_shrink(self.allocator, ctx, v)) |s| {
+                    defer self.allocator.free(s);
+                    _ = w.writeAll(s) catch {};
+                } else |_| {
+                    _ = w.writeAll("[unprintable]") catch {};
+                }
+            } else {
+                _ = w.writeAll("[unprintable]") catch {};
+            }
         }
     }
 
@@ -571,7 +625,7 @@ pub const Engine = struct {
 
 test "Promise creation and resolution" {
     const testing = std.testing;
-    var engine = Engine.init();
+    var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
 
     // Create a deferred promise
@@ -609,7 +663,7 @@ test "Promise creation and resolution" {
 
 test "Promise rejection" {
     const testing = std.testing;
-    var engine = Engine.init();
+    var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
 
     // Create a deferred promise

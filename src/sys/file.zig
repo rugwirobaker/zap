@@ -1509,7 +1509,7 @@ pub fn install_file_io(engine: *Engine, zap_obj: c.JSObjectRef) !void {
 // === Tests ===
 
 test "Zap.write() single file" {
-    var engine = Engine.init();
+    var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
 
     var runtime = try Runtime.init(std.testing.allocator, &engine);
@@ -1552,7 +1552,7 @@ test "Zap.file().text() read" {
         try file.writeAll(test_content);
     }
 
-    var engine = Engine.init();
+    var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
 
     var runtime = try Runtime.init(std.testing.allocator, &engine);
@@ -1571,7 +1571,7 @@ test "Zap.file().text() read" {
 }
 
 test "Zap.write() multiple files sequentially" {
-    var engine = Engine.init();
+    var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
 
     var runtime = try Runtime.init(std.testing.allocator, &engine);
@@ -1618,7 +1618,7 @@ test "Zap.write() multiple files sequentially" {
 }
 
 test "Zap.write() with async function" {
-    var engine = Engine.init();
+    var engine = try Engine.init(std.testing.allocator);
     defer engine.deinit();
 
     var runtime = try Runtime.init(std.testing.allocator, &engine);

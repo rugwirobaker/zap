@@ -1,7 +1,7 @@
 // Tweak these three to shape the workload
 const COUNT = 1_000_000; // total console.log calls
 const SIZE = 64; // payload bytes per line (approx)
-const MODE = "templ"; // simple | str | templ | multi | obj
+const MODE = "simple"; // simple | str | templ | multi | obj
 
 function payload(n) {
     return "x".repeat(n);

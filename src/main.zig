@@ -19,7 +19,7 @@ pub fn main() !void {
 
     const alloc = arena.allocator();
 
-    var engine = Engine.init();
+    var engine = try Engine.init(gpa_allocator);
     defer engine.deinit();
 
     var runtime = try Runtime.init(gpa_allocator, &engine);
