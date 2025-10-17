@@ -347,6 +347,16 @@ pub const Engine = struct {
     /// - On success with a non-null result and print_last_value=true: prints the result's string representation to stdout.
     /// Returns: void on success; error.JSException on throw.
     /// Notes: Side-effectful (writes to stdout/stderr). Evaluation starts at line 1.
+    // TODO: Support top-level await by treating scripts as ES modules
+    //   Current: Scripts run in "script mode" - top-level await causes SyntaxError
+    //   Options:
+    //     1. Enable module mode in JSGlobalContextCreate
+    //     2. Add --module flag to treat scripts as modules
+    //     3. Auto-detect and wrap top-level await in async IIFE
+    //   References:
+    //     - JSC supports top-level await in module contexts
+    //     - Need to use JSModuleLoader or evaluate as module
+    //     - Bun/Node/Deno all support this by default
     pub fn eval_script(self: *Engine, alloc: std.mem.Allocator, code: []const u8, label: []const u8) !c.JSValueRef {
         var ex: c.JSValueRef = null;
 

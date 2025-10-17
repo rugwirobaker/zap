@@ -209,7 +209,7 @@ pub fn file_sink_write_complete(
         if (ctx.sink_handle.close_on_write_complete) {
             if (ctx.sink_handle.file_fd) |fd| {
                 // Fsync to ensure durability
-                std.posix.fsync(fd) catch {};
+                // std.posix.fsync(fd) catch {}; Bun does seem to do this
                 // Close the file
                 std.posix.close(fd);
                 ctx.sink_handle.file_fd = null;

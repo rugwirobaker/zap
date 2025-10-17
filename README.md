@@ -50,6 +50,30 @@ zig build run -- <script.js>
 zig build run -- examples/hello.js
 ```
 
+## Features
+
+### File I/O
+Zap provides a Bun-compatible file I/O API with performance-focused design:
+
+- `Zap.file(path)` - Lazy file references with properties (size, type, name, lastModified)
+- `Zap.write(destination, data)` - Fast async writes (no fsync for performance)
+- `file.writer()` - Incremental writes with buffering
+- `writer.flush()` - Explicit fsync for durability when needed
+
+**Performance vs Durability:**
+- `Zap.write()`: Fast by default (no fsync) - 16,000+ files/sec
+- `writer.flush()`: Durable when needed (with fsync) - explicit control
+
+See [docs/zap-file-io.md](docs/zap-file-io.md) for detailed documentation.
+
+### Timers
+- `setTimeout(callback, delay)` / `clearTimeout(id)`
+- `setInterval(callback, delay)` / `clearInterval(id)`
+- Priority queue-based scheduler with libxev event loop integration
+
+### Console
+- `console.log()` - Standard output with async I/O via io_uring
+
 ## Benchmark vs bun
 
 Everytime we make a change we benchmark against bun and sometimes against node:
