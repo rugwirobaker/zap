@@ -4,7 +4,7 @@ A JavaScript runtime as an excuse to learn Zig
 
 ## Requirements
 
-- **Zig**: Latest stable version
+- **Zig**: Version 0.15.1
 - **JavaScriptCore**: Version 2.48.7 (javascriptcoregtk-4.0)
   ```bash
   # Install on Ubuntu/Debian
@@ -82,17 +82,24 @@ Everytime we make a change we benchmark against bun and sometimes against node:
 # Build optimized for speed
 zig build -Doptimize=ReleaseFast
 # use hyperfine to compare the two running a looping script that call console.log
-hyperfine './zig-out/bin/zap run examples/benchmarks.js > /dev/null' \
-'bun run examples/benchmarks.js > /dev/null'
-Benchmark 1: ./zig-out/bin/zap run examples/benchmarks.js > /dev/null
- Time (mean ± σ):      1.896 s ±  0.034 s    [User: 1.532 s, System: 0.380 s]
- Range (min … max):    1.869 s …  1.965 s    10 runs
+hyperfine --shell none --warmup 4 \
+> './zig-out/bin/zap run examples/bench_console.js > /dev/null' \
+> 'bun run examples/bench_console.js > /dev/null' \
+> 'node examples/bench_console.js > /dev/null'
+Benchmark 1: ./zig-out/bin/zap run examples/bench_console.js > /dev/null
+ Time (mean ± σ):     805.4 ms ±   5.8 ms    [User: 802.7 ms, System: 5.6 ms]
+ Range (min … max):   798.1 ms … 814.8 ms    10 runs
 
-Benchmark 2: bun run examples/benchmarks.js > /dev/null
- Time (mean ± σ):     999.1 ms ±   6.7 ms    [User: 680.0 ms, System: 330.6 ms]
- Range (min … max):   990.4 ms … 1013.0 ms    10 runs
+Benchmark 2: bun run examples/bench_console.js > /dev/null
+ Time (mean ± σ):     789.8 ms ±   7.5 ms    [User: 493.7 ms, System: 303.0 ms]
+ Range (min … max):   783.3 ms … 809.3 ms    10 runs
+
+Benchmark 3: node examples/bench_console.js > /dev/null
+ Time (mean ± σ):      2.745 s ±  0.044 s    [User: 2.459 s, System: 0.349 s]
+ Range (min … max):    2.686 s …  2.822 s    10 runs
 
 Summary
- bun run examples/benchmarks.js > /dev/null ran
-   1.90 ± 0.04 times faster than ./zig-out/bin/zap run examples/benchmarks.js > /dev/null
+ bun run examples/bench_console.js > /dev/null ran
+   1.02 ± 0.01 times faster than ./zig-out/bin/zap run examples/bench_console.js > /dev/null
+   3.48 ± 0.06 times faster than node examples/bench_console.js > /dev/null
 ```
