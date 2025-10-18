@@ -18,6 +18,7 @@ const Engine = @import("engine.zig").Engine;
 const bindings = @import("bindings.zig");
 const c = bindings.c;
 const file = @import("sys/file.zig");
+const tcp = @import("sys/tcp.zig");
 const timers = @import("timers.zig");
 const TimerContext = timers.TimerContext;
 const TimerCancelContext = timers.TimerCancelContext;
@@ -40,9 +41,11 @@ pub const Runtime = struct {
     protected_count: usize,
     running: bool,
     invoke_counter: usize,
+    active_tcp_handles: usize, // Track active TCP handles (servers, sockets) that keep process alive
     stdout_buffer: [65536]u8,
     stdout_writer: std.fs.File.Writer,
     unhandled_rejections: std.ArrayList(c.JSValueRef),
+    active_servers: std.ArrayList(*tcp.ServerContext), // Track active TCP servers for cleanup
 
     /// Creates a new Runtime with the given allocator and JavaScript engine.
     /// Creates and owns an event loop configured with a threadpool for async file operations.
@@ -70,10 +73,12 @@ pub const Runtime = struct {
         self.protected_count = 0;
         self.running = false;
         self.invoke_counter = 0;
+        self.active_tcp_handles = 0;
         self.stdout_buffer = undefined;
         // Create persistent buffered writer for console.log
         self.stdout_writer = std.fs.File.stdout().writer(&self.stdout_buffer);
         self.unhandled_rejections = std.ArrayList(c.JSValueRef){};
+        self.active_servers = std.ArrayList(*tcp.ServerContext){};
 
         return self;
     }
@@ -91,6 +96,14 @@ pub const Runtime = struct {
         }
         self.protected_count -= self.unhandled_rejections.items.len;
         self.unhandled_rejections.deinit(self.allocator);
+
+        // Cleanup any remaining active TCP servers
+        // This ensures all GC-protected server contexts are properly freed
+        for (self.active_servers.items) |server_ctx| {
+            server_ctx.deinit();
+            self.allocator.destroy(server_ctx);
+        }
+        self.active_servers.deinit(self.allocator);
 
         // Assert no GC leaks
         std.debug.assert(self.protected_count == 0);
@@ -145,6 +158,29 @@ pub const Runtime = struct {
     pub fn stop(self: *Runtime) void {
         self.running = false;
         self.loop.stop(); // Signal the loop to exit
+    }
+
+    /// Register a TCP server with the runtime for lifecycle tracking.
+    /// Called when a server is created via Zap.listen().
+    pub fn register_server(self: *Runtime, server_ctx: *tcp.ServerContext) !void {
+        try self.active_servers.append(self.allocator, server_ctx);
+    }
+
+    /// Unregister and cleanup a TCP server.
+    /// Called when a server is closed via server.close() or server.stop().
+    /// Removes the server from tracking, calls deinit(), and frees the ServerContext.
+    pub fn unregister_server(self: *Runtime, server_ctx: *tcp.ServerContext) void {
+        // Find and remove from active servers list
+        for (self.active_servers.items, 0..) |s, i| {
+            if (s == server_ctx) {
+                _ = self.active_servers.swapRemove(i);
+                break;
+            }
+        }
+
+        // Cleanup server context (unprotects GC values, closes connections)
+        server_ctx.deinit();
+        self.allocator.destroy(server_ctx);
     }
 
     /// Track an unhandled promise rejection.
@@ -283,7 +319,7 @@ pub const Runtime = struct {
     }
 
     // Helper to extract runtime from private data
-    pub fn get_runtime_from_context(ctx: c.JSContextRef) ?*Runtime {
+    pub fn get_from_context(ctx: c.JSContextRef) ?*Runtime {
         const global = c.JSContextGetGlobalObject(ctx);
         const prop_name = c.JSStringCreateWithUTF8CString("__zapRuntime__");
         defer c.JSStringRelease(prop_name);
@@ -311,7 +347,7 @@ pub const Runtime = struct {
         argv: [*c]const c.JSValueRef,
         _: [*c]c.JSValueRef,
     ) callconv(.c) c.JSValueRef {
-        const runtime = get_runtime_from_context(ctx) orelse {
+        const runtime = get_from_context(ctx) orelse {
             return c.JSValueMakeUndefined(ctx);
         };
 
@@ -349,7 +385,7 @@ pub const Runtime = struct {
         argv: [*c]const c.JSValueRef,
         _: [*c]c.JSValueRef,
     ) callconv(.c) c.JSValueRef {
-        const runtime = get_runtime_from_context(ctx) orelse {
+        const runtime = get_from_context(ctx) orelse {
             return c.JSValueMakeUndefined(ctx);
         };
 
@@ -477,6 +513,9 @@ pub const Runtime = struct {
 
         // Install file I/O methods
         try file.install_file_io(self.engine, zap_obj);
+
+        // Install TCP methods
+        try tcp.install_tcp(self.engine, zap_obj);
 
         // Set as global
         try self.engine.set_global_object("Zap", zap_obj);

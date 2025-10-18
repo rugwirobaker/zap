@@ -170,7 +170,7 @@ fn set_timeout_callback(
     _ = function;
     _ = thisObject;
 
-    const runtime = Runtime.get_runtime_from_context(ctx) orelse {
+    const runtime = Runtime.get_from_context(ctx) orelse {
         bindings.set_exception(ctx, exception, "Runtime not found");
         return c.JSValueMakeUndefined(ctx);
     };
@@ -298,7 +298,7 @@ fn set_interval_callback(
     _ = function;
     _ = thisObject;
 
-    const runtime = Runtime.get_runtime_from_context(ctx) orelse {
+    const runtime = Runtime.get_from_context(ctx) orelse {
         bindings.set_exception(ctx, exception, "Runtime not found");
         return c.JSValueMakeUndefined(ctx);
     };
